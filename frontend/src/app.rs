@@ -24,9 +24,9 @@ use common::login::LoginInput;
 use common::push::PushConfig;
 use common::show_orderlist::OrderResponse;
 use common::taskmanager::{
-    AddAccountRequest, FetchImageRequest, FetchPolicyRequest, GetAllorderRequest,
-    GetBuyerInfoRequest, GetTicketInfoRequest, QrCodeLoginRequest, SignoutAccountRequest,
-    TaskManager, TaskRequest, TaskResult, TaskStatus,
+    AddAccountRequest, FetchImageRequest, FetchOrderPayQrRequest, FetchPolicyRequest,
+    GetAllorderRequest, GetBuyerInfoRequest, GetTicketInfoRequest, QrCodeLoginRequest,
+    SignoutAccountRequest, TaskManager, TaskRequest, TaskResult, TaskStatus,
 };
 use common::ticket::{BilibiliTicket, BuyerInfo};
 use common::utility::CustomConfig;
@@ -184,6 +184,8 @@ pub struct Myapp {
     pub orderlist_active_task_id: Option<String>,
     pub orderlist_error: Option<String>,
     pub orderlist_detail_id: Option<String>,
+    pub orderlist_paying_order_id: Option<String>,
+    pub orderlist_pay_task_id: Option<String>,
 
     // 抢票向导状态
     pub status_delay: usize,
@@ -219,6 +221,7 @@ pub struct Myapp {
     // 多成功订单支付二维码队列与纹理缓存
     pub pending_pay_qrs: VecDeque<PayQrItem>,
     pub pay_qr_texture_cache: Option<(String, egui::TextureHandle)>,
+    pub pay_qr_bring_to_front: bool,
 
     pub machine_id: String,
     pub announce1: Option<String>,
@@ -481,6 +484,8 @@ impl Myapp {
             orderlist_active_task_id: None,
             orderlist_error: None,
             orderlist_detail_id: None,
+            orderlist_paying_order_id: None,
+            orderlist_pay_task_id: None,
             status_delay: 2,
             grab_mode: initial_grab_mode,
             selected_account_uid: None,
@@ -508,6 +513,7 @@ impl Myapp {
             local_captcha: LocalCaptcha::new(),
             pending_pay_qrs: VecDeque::new(),
             pay_qr_texture_cache: None,
+            pay_qr_bring_to_front: false,
             announce1: None,
             announce2: None,
             announce3: None,
@@ -939,6 +945,73 @@ impl Myapp {
         }
     }
 
+    /// 从订单列表点击「扫码支付」时异步拉取指定订单的最新支付二维码链接
+    pub fn request_order_pay_qr(&mut self, uid: i64, order: &common::show_orderlist::Order) {
+        let oid = order.order_id.trim();
+        if oid.is_empty() || oid == "0" {
+            self.show_error("该订单编号为空，无法获取支付二维码");
+            return;
+        }
+        let Some(account) = self
+            .account_manager
+            .accounts
+            .iter()
+            .find(|a| a.uid == uid)
+            .cloned()
+        else {
+            self.show_error(format!("未找到账号 {}", uid));
+            return;
+        };
+        let Some(cookie_manager) = account.cookie_manager.clone() else {
+            if self.initializing_account_uids.contains(&uid) {
+                self.show_info("账号客户端正在初始化，请稍候再试");
+            } else {
+                self.show_error("账号客户端未初始化，请重新登录");
+            }
+            return;
+        };
+
+        let pay_money_fen = if order.pay_money > 0 {
+            order.pay_money
+        } else {
+            order.total_money.max(0)
+        };
+        let ticket_name = if !order.item_info.sku_name.trim().is_empty() {
+            order.item_info.sku_name.trim().to_string()
+        } else {
+            order.item_info.screen_name.trim().to_string()
+        };
+        let req = TaskRequest::FetchOrderPayQrRequest(FetchOrderPayQrRequest {
+            task_id: String::new(),
+            uid,
+            account_name: account.name,
+            order_id: oid.to_string(),
+            project_name: if order.item_info.name.trim().is_empty() {
+                format!("订单 {}", oid)
+            } else {
+                order.item_info.name.trim().to_string()
+            },
+            screen_name: order.item_info.screen_name.trim().to_string(),
+            ticket_name,
+            count: order.count.max(1) as usize,
+            pay_money_fen,
+            cookie_manager,
+        });
+
+        match self.task_manager.submit_task(req) {
+            Ok(task_id) => {
+                self.orderlist_paying_order_id = Some(oid.to_string());
+                self.orderlist_pay_task_id = Some(task_id);
+            }
+            Err(e) => {
+                self.orderlist_paying_order_id = None;
+                self.orderlist_pay_task_id = None;
+                self.show_error(format!("提交支付二维码查询失败: {}", e));
+                log::error!("订单 {} 提交支付二维码查询失败: {}", oid, e);
+            }
+        }
+    }
+
     pub fn request_signout(&mut self, uid: i64) {
         if self.signout_pending_uids.contains(&uid) {
             return;
@@ -1071,6 +1144,8 @@ impl Myapp {
             self.orderlist_active_task_id = None;
             self.orderlist_error = None;
             self.orderlist_detail_id = None;
+            self.orderlist_paying_order_id = None;
+            self.orderlist_pay_task_id = None;
         }
         if self
             .total_order_data
@@ -1469,6 +1544,44 @@ impl Myapp {
                         );
                     }
                 }
+                TaskResult::FetchOrderPayQrResult(pay_res) => {
+                    if self.orderlist_pay_task_id.as_deref() == Some(pay_res.task_id.as_str()) {
+                        self.orderlist_paying_order_id = None;
+                        self.orderlist_pay_task_id = None;
+                    }
+                    if pay_res.success {
+                        if let Some(pay_url) = pay_res.pay_url {
+                            // 若队列中已有同一笔订单的旧支付码，去重后将最新支付码置顶弹出
+                            self.pending_pay_qrs
+                                .retain(|item| item.order_id != pay_res.order_id);
+                            self.pending_pay_qrs.push_front(PayQrItem {
+                                pay_url,
+                                order_id: pay_res.order_id.clone(),
+                                account_name: pay_res.account_name,
+                                project_name: pay_res.project_name,
+                                screen_name: pay_res.screen_name,
+                                ticket_name: pay_res.ticket_name,
+                                count: pay_res.count.max(1),
+                                pay_money_fen: pay_res.pay_money_fen,
+                                created_at: Instant::now(),
+                            });
+                            self.pay_qr_texture_cache = None;
+                            self.pay_qr_bring_to_front = true;
+                            if pay_res.is_fallback_url {
+                                self.show_info(pay_res.message);
+                            } else {
+                                self.show_success(format!(
+                                    "已加载订单 {} 的支付二维码，请尽快完成扫码支付",
+                                    pay_res.order_id
+                                ));
+                            }
+                        } else {
+                            self.show_error("支付链接为空，请重试或前往 B 站 App 完成支付");
+                        }
+                    } else {
+                        self.show_error(pay_res.message);
+                    }
+                }
                 TaskResult::GetTicketInfoResult(ticket_result) => {
                     if self.project_info_active_task_id.as_deref()
                         != Some(ticket_result.task_id.as_str())
@@ -1679,6 +1792,7 @@ impl Myapp {
                             created_at: Instant::now(),
                         };
                         self.pending_pay_qrs.push_back(item);
+                        self.pay_qr_bring_to_front = true;
                         let yuan = pay_money_fen as f64 / 100.0;
                         let title = format!("恭喜！{} 抢票成功（¥{:.2}）", confirm.project_name, yuan);
                         log::info!("已弹出支付二维码，订单号: {}（请在有效期内尽快完成支付）", order_id);
@@ -1919,6 +2033,8 @@ impl eframe::App for Myapp {
                     self.orderlist_error = None;
                     self.orderlist_requesting = false;
                     self.orderlist_active_task_id = None;
+                    self.orderlist_paying_order_id = None;
+                    self.orderlist_pay_task_id = None;
                     self.orderlist_need_reload = true;
                 } else if self.total_order_data.is_none()
                     && !self.orderlist_requesting
@@ -2113,6 +2229,7 @@ impl eframe::App for Myapp {
             || !self.initializing_account_uids.is_empty()
             || !self.signout_pending_uids.is_empty()
             || self.orderlist_requesting
+            || self.orderlist_paying_order_id.is_some()
             || self.project_info_requesting
             || self.buyer_info_requesting
             || !self.settings_buyer_refresh_tasks.is_empty()

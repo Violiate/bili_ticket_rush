@@ -32,6 +32,7 @@ pub enum TaskRequest {
     PushRequest(PushRequest),
     SubmitLoginSmsRequest(SubmitLoginSmsRequest),
     GetAllorderRequest(GetAllorderRequest),
+    FetchOrderPayQrRequest(FetchOrderPayQrRequest),
     GetTicketInfoRequest(GetTicketInfoRequest),
     GetBuyerInfoRequest(GetBuyerInfoRequest),
     GrabTicketRequest(GrabTicketRequest),
@@ -51,6 +52,7 @@ pub enum TaskResult {
     PushResult(PushRequestResult),
     SubmitSmsLoginResult(SubmitSmsLoginResult),
     GetAllorderRequestResult(GetAllorderRequestResult),
+    FetchOrderPayQrResult(FetchOrderPayQrResult),
     GetTicketInfoResult(GetTicketInfoResult),
     GetBuyerInfoResult(GetBuyerInfoResult),
     GrabTicketResult(GrabTicketResult),
@@ -184,6 +186,37 @@ pub struct GetAllorderRequestResult {
     pub message: String,
     pub order_info: Option<OrderResponse>,
     pub timestamp: Instant,
+}
+
+// 从订单列表异步重新拉取待支付订单的扫码支付链接
+pub struct FetchOrderPayQrRequest {
+    pub task_id: String,
+    pub uid: i64,
+    pub account_name: String,
+    pub order_id: String,
+    pub project_name: String,
+    pub screen_name: String,
+    pub ticket_name: String,
+    pub count: usize,
+    pub pay_money_fen: i64,
+    pub cookie_manager: Arc<CookieManager>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchOrderPayQrResult {
+    pub task_id: String,
+    pub uid: i64,
+    pub account_name: String,
+    pub order_id: String,
+    pub project_name: String,
+    pub screen_name: String,
+    pub ticket_name: String,
+    pub count: usize,
+    pub pay_money_fen: i64,
+    pub success: bool,
+    pub pay_url: Option<String>,
+    pub is_fallback_url: bool,
+    pub message: String,
 }
 
 pub struct QrCodeLoginRequest {

@@ -154,6 +154,8 @@ impl Default for PayModalActions {
     }
 }
 
+const PAY_QR_WINDOW_ID: &str = "pay_qr_modal_window";
+
 pub fn show(app: &mut Myapp, ctx: &egui::Context) {
     let Some(item) = app.pending_pay_qrs.front().cloned() else {
         return;
@@ -188,6 +190,13 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context) {
     };
 
     let actions = render_pay_window(ctx, &item, queue_len, &qr_result, &mut window_open);
+    if app.pay_qr_bring_to_front {
+        app.pay_qr_bring_to_front = false;
+        ctx.move_to_top(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(PAY_QR_WINDOW_ID),
+        ));
+    }
 
     if actions.open_in_browser
         && (item.pay_url.starts_with("https://") || item.pay_url.starts_with("http://"))
@@ -226,7 +235,8 @@ fn render_pay_window(
 
     let (default_sz, min_sz, max_sz) = bounded_window_sizes(ctx, 700.0, 476.0, 440.0, 380.0);
 
-    egui::Window::new("抢票成功 · 扫码支付")
+    egui::Window::new("待支付订单 · 扫码付款")
+        .id(egui::Id::new(PAY_QR_WINDOW_ID))
         .open(window_open)
         .resizable(true)
         .constrain(true)
@@ -927,7 +937,7 @@ mod tests {
                 let _ = ctx.run(raw_input, |ctx| {
                     let _ = render_pay_window(ctx, &item, 2, &qr_res, &mut open);
                     if let Some(rect) = ctx.memory(|m| {
-                        m.area_rect(egui::Id::new("抢票成功 · 扫码支付"))
+                        m.area_rect(egui::Id::new(super::PAY_QR_WINDOW_ID))
                     }) {
                         widths.push(rect.width());
                     }

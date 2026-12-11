@@ -653,6 +653,74 @@ pub(crate) fn has_actionable_risk_verification(risk_param: &TokenRiskParam) -> b
             .is_some_and(|v| !v.is_null())
 }
 
+/// 将订单列表点击「扫码支付」后调用 `getPayParam` 的结果归类为 `(success, pay_url, is_fallback_url, message)`
+pub(crate) fn resolve_order_pay_qr_outcome(
+    order_id: &str,
+    api_result: Result<CheckFakeResultData, PayParamError>,
+) -> (bool, Option<String>, bool, String) {
+    let trimmed_id = order_id.trim();
+    match api_result {
+        Ok(pay_param) if !pay_param.code_url.trim().is_empty() => (
+            true,
+            Some(pay_param.code_url.trim().to_string()),
+            false,
+            "获取支付二维码成功".to_string(),
+        ),
+        Ok(_) => {
+            let fallback = build_order_detail_fallback_url(trimmed_id);
+            (
+                true,
+                Some(fallback),
+                true,
+                "未返回直扫二维码，已生成订单详情页链接，可扫码或浏览器打开继续付款".to_string(),
+            )
+        }
+        Err(PayParamError::OrderNotFound { code, message }) => (
+            false,
+            None,
+            false,
+            format!("该订单已失效或已取消({}: {})，请刷新订单列表", code, message),
+        ),
+        Err(PayParamError::Unavailable(err)) => {
+            let terminal_business_err = err.contains("已支付")
+                || err.contains("已付款")
+                || err.contains("支付完成")
+                || err.contains("无需支付")
+                || err.contains("已关闭")
+                || err.contains("已取消")
+                || err.contains("超时")
+                || err.contains("不存在")
+                || err.contains("未登录")
+                || err.contains("登录失效")
+                || err.contains("无权限");
+            if terminal_business_err {
+                return (
+                    false,
+                    None,
+                    false,
+                    format!("无法获取支付二维码：{}", err),
+                );
+            }
+            if err.contains("未返回有效 code_url") && !trimmed_id.is_empty() && trimmed_id != "0" {
+                let fallback = build_order_detail_fallback_url(trimmed_id);
+                return (
+                    true,
+                    Some(fallback),
+                    true,
+                    "该订单暂未返回直扫二维码，已生成订单详情页链接，可扫码或浏览器打开支付"
+                        .to_string(),
+                );
+            }
+            (
+                false,
+                None,
+                false,
+                format!("获取支付二维码失败：{}", err),
+            )
+        }
+    }
+}
+
 fn is_cancelled(cancel_flag: &Arc<AtomicBool>, cancel_rx: &watch::Receiver<bool>) -> bool {
     cancel_flag.load(Ordering::Relaxed) || *cancel_rx.borrow()
 }
@@ -1119,6 +1187,66 @@ impl TaskManager for TaskManagerImpl {
                                                     timestamp: Instant::now(),
                                                 },
                                             ));
+                                    });
+                                }
+                                TaskRequest::FetchOrderPayQrRequest(pay_req) => {
+                                    let cookie_manager = pay_req.cookie_manager;
+                                    let uid = pay_req.uid;
+                                    let account_name = pay_req.account_name;
+                                    let order_id = pay_req.order_id;
+                                    let project_name = pay_req.project_name;
+                                    let screen_name = pay_req.screen_name;
+                                    let ticket_name = pay_req.ticket_name;
+                                    let count = pay_req.count;
+                                    let pay_money_fen = pay_req.pay_money_fen;
+
+                                    tokio::spawn(async move {
+                                        log::info!(
+                                            "正在为订单 {} 拉取扫码支付链接 (uid={}, task_id={})",
+                                            order_id,
+                                            uid,
+                                            task_id
+                                        );
+                                        let api_res = fetch_order_pay_param(
+                                            cookie_manager,
+                                            &order_id,
+                                        )
+                                        .await;
+                                        let (success, pay_url, is_fallback_url, message) =
+                                            resolve_order_pay_qr_outcome(&order_id, api_res);
+                                        if success {
+                                            log::info!(
+                                                "订单 {} 支付二维码拉取完成 (fallback={}): {}",
+                                                order_id,
+                                                is_fallback_url,
+                                                message
+                                            );
+                                        } else {
+                                            log::warn!(
+                                                "订单 {} 支付二维码拉取失败: {}",
+                                                order_id,
+                                                message
+                                            );
+                                        }
+                                        let _ = result_tx.send(
+                                            TaskResult::FetchOrderPayQrResult(
+                                                FetchOrderPayQrResult {
+                                                    task_id,
+                                                    uid,
+                                                    account_name,
+                                                    order_id,
+                                                    project_name,
+                                                    screen_name,
+                                                    ticket_name,
+                                                    count,
+                                                    pay_money_fen,
+                                                    success,
+                                                    pay_url,
+                                                    is_fallback_url,
+                                                    message,
+                                                },
+                                            ),
+                                        );
                                     });
                                 }
                                 TaskRequest::GetTicketInfoRequest(get_ticketinfo_req) => {
@@ -3757,6 +3885,48 @@ mod tests {
         .expect("valid non-empty code_url should pass");
         assert_eq!(valid.sign, "sig_abc");
         assert_eq!(valid.code_url, "https://pay.bilibili.com/qr?id=999");
+    }
+
+    #[test]
+    fn order_pay_qr_outcome_handles_direct_qr_fallback_and_expired_orders() {
+        let (ok, url, fallback, _) = resolve_order_pay_qr_outcome(
+            "20261211001",
+            Ok(CheckFakeResultData {
+                sign: "s".to_string(),
+                code_url: "https://pay.bilibili.com/payplatform-h5/pccashier.html?id=1".to_string(),
+            }),
+        );
+        assert!(ok && !fallback);
+        assert_eq!(
+            url.as_deref(),
+            Some("https://pay.bilibili.com/payplatform-h5/pccashier.html?id=1")
+        );
+
+        let (ok2, url2, fallback2, _) = resolve_order_pay_qr_outcome(
+            "20261211002",
+            Err(PayParamError::Unavailable(
+                "getPayParam 未返回有效 code_url (deviceType=2)".to_string(),
+            )),
+        );
+        assert!(ok2 && fallback2);
+        assert!(url2.unwrap().contains("orderDetail.html?order_id=20261211002"));
+
+        let (ok3, url3, _, msg3) = resolve_order_pay_qr_outcome(
+            "20261211003",
+            Err(PayParamError::OrderNotFound {
+                code: 100018,
+                message: "订单已取消".to_string(),
+            }),
+        );
+        assert!(!ok3 && url3.is_none());
+        assert!(msg3.contains("已失效或已取消"));
+
+        let (ok4, url4, _, msg4) = resolve_order_pay_qr_outcome(
+            "20261211004",
+            Err(PayParamError::Unavailable("getPayParam 失败(100020): 订单已支付".to_string())),
+        );
+        assert!(!ok4 && url4.is_none());
+        assert!(msg4.contains("订单已支付"));
     }
 
     #[test]
