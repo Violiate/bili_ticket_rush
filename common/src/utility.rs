@@ -199,6 +199,14 @@ impl CustomConfig {
         let pid = project_id.trim();
         self.recent_projects.retain(|item| item.project_id != pid);
     }
+
+    /// 钳位抢票轮询与重试微调参数到安全区间，防止异常配置引发高频风控或 0ms 死循环
+    pub fn clamp_tuning_bounds(&mut self) {
+        self.grab_interval_ms = self.grab_interval_ms.clamp(500, 10_000);
+        self.max_retry_count = self.max_retry_count.clamp(10, 200);
+        self.order_retry_delay_ms = self.order_retry_delay_ms.clamp(200, 3_000);
+        self.default_grab_mode = self.default_grab_mode.min(2);
+    }
 }
 
 fn sanitize_default_buyer_ids(ids: &[i64]) -> Vec<i64> {
@@ -303,6 +311,20 @@ mod tests {
         assert!(!rendered.contains("100000001"));
         assert!(!rendered.contains("998877"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn clamp_tuning_bounds_enforces_safe_ranges() {
+        let mut cfg = CustomConfig::new();
+        cfg.grab_interval_ms = 0;
+        cfg.max_retry_count = 9999;
+        cfg.order_retry_delay_ms = 10;
+        cfg.default_grab_mode = 99;
+        cfg.clamp_tuning_bounds();
+        assert_eq!(cfg.grab_interval_ms, 500);
+        assert_eq!(cfg.max_retry_count, 200);
+        assert_eq!(cfg.order_retry_delay_ms, 200);
+        assert_eq!(cfg.default_grab_mode, 2);
     }
 
     #[test]

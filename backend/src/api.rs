@@ -109,7 +109,8 @@ pub(crate) fn parse_pay_param_response(value: &Value) -> Result<CheckFakeResultD
             || err_msg.contains("订单不存在")
             || err_msg.contains("订单已取消")
             || err_msg.contains("订单已关闭")
-            || err_msg.contains("订单已失效");
+            || err_msg.contains("订单已失效")
+            || err_msg.contains("订单已超时");
         if is_not_found {
             return Err(PayParamError::OrderNotFound {
                 code: err_code,

@@ -8,6 +8,7 @@ use crate::windows::{bounded_window_sizes, show_resizable_body_with};
 
 const ORDER_PAGE_SIZE: usize = 10;
 const ORDER_FILTER_MEM_KEY: &str = "orderlist_status_filter_v2";
+const ORDER_SEARCH_MEM_KEY: &str = "orderlist_search_query_v2";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum OrderFilter {
@@ -132,6 +133,7 @@ struct OrderListFrameActions {
     pay_order_to_fetch: Option<Order>,
     toggle_detail_id: Option<String>,
     next_filter: Option<OrderFilter>,
+    search_query: String,
 }
 
 impl Default for OrderListFrameActions {
@@ -143,6 +145,7 @@ impl Default for OrderListFrameActions {
             pay_order_to_fetch: None,
             toggle_detail_id: None,
             next_filter: None,
+            search_query: String::new(),
         }
     }
 }
@@ -187,13 +190,20 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context) {
     let active_filter = ctx
         .data(|d| d.get_temp::<OrderFilter>(filter_id))
         .unwrap_or(OrderFilter::All);
+    let search_id = egui::Id::new((ORDER_SEARCH_MEM_KEY, uid));
+    let initial_search_query = ctx
+        .data(|d| d.get_temp::<String>(search_id))
+        .unwrap_or_default();
 
     let unpaid_on_page = current_orders
         .as_ref()
         .map(|resp| resp.data.list.iter().filter(|o| is_order_unpaid(o)).count())
         .unwrap_or(0);
 
-    let mut actions = OrderListFrameActions::default();
+    let mut actions = OrderListFrameActions {
+        search_query: initial_search_query,
+        ..Default::default()
+    };
     let mut esc_close = false;
     let palette = OrderPalette::from_dark_mode(ctx.style().visuals.dark_mode);
     let (default_sz, min_sz, max_sz) = bounded_window_sizes(ctx, 860.0, 640.0, 520.0, 400.0);
@@ -287,14 +297,23 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context) {
                                 .data
                                 .list
                                 .iter()
-                                .filter(|o| active_filter.matches(o))
+                                .filter(|o| {
+                                    active_filter.matches(o)
+                                        && matches_order_search(o, &acts.search_query)
+                                })
                                 .collect();
 
                             if filtered.is_empty() {
+                                let has_search = !acts.search_query.trim().is_empty();
+                                let empty_title = if has_search {
+                                    format!("未找到包含「{}」的订单", acts.search_query.trim())
+                                } else {
+                                    format!("本页暂无「{}」状态的订单", active_filter.label())
+                                };
                                 render_empty_state(
                                     ui,
-                                    &format!("本页暂无「{}」状态的订单", active_filter.label()),
-                                    "你可以切换筛选标签或翻页查看更多历史订单",
+                                    &empty_title,
+                                    "你可以清空搜索词、切换筛选标签或翻页查看更多订单",
                                     true,
                                     body_outer_w,
                                     &palette,
@@ -341,7 +360,11 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context) {
 
     if let Some(next_filter) = actions.next_filter {
         ctx.data_mut(|d| d.insert_temp(filter_id, next_filter));
+        if next_filter == OrderFilter::All && !actions.search_query.is_empty() {
+            actions.search_query.clear();
+        }
     }
+    ctx.data_mut(|d| d.insert_temp(search_id, actions.search_query));
 
     if let Some(toggle_id) = actions.toggle_detail_id {
         if app.orderlist_detail_id.as_deref() == Some(toggle_id.as_str()) {
@@ -452,7 +475,7 @@ fn render_header_bar(
 
     ui.add_space(8.0);
 
-    // 第二行：状态快速筛选胶囊条
+    // 第二行：状态快速筛选胶囊条 + 右侧关键词实时搜索框
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(7.0, 5.0);
         for filter in [
@@ -493,6 +516,53 @@ fn render_header_bar(
                 acts.next_filter = Some(filter);
             }
         }
+
+        // 实时筛选搜索框（支持按活动名 / 订单号 / 场次即时过滤）
+        let search_w = if ui.available_width() >= 210.0 {
+            195.0
+        } else {
+            (ui.available_width() - 4.0).max(140.0)
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::Frame::none()
+                .fill(palette.btn_bg)
+                .stroke(Stroke::new(1.0, palette.btn_border))
+                .rounding(Rounding::same(13.0))
+                .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                .show(ui, |ui| {
+                    ui.set_width((search_w - 18.0).max(110.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let has_text = !acts.search_query.is_empty();
+                        let edit_w = (ui.available_width() - if has_text { 18.0 } else { 2.0 })
+                            .max(80.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut acts.search_query)
+                                .hint_text("搜索活动 / 订单号")
+                                .font(egui::FontId::proportional(12.0))
+                                .text_color(palette.text_primary)
+                                .desired_width(edit_w)
+                                .frame(false),
+                        );
+                        if has_text
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .size(12.5)
+                                            .color(palette.text_muted),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(16.0, 16.0)),
+                                )
+                                .on_hover_text("清空搜索")
+                                .clicked()
+                        {
+                            acts.search_query.clear();
+                        }
+                    });
+                });
+        });
     });
 
     ui.add_space(6.0);
@@ -1378,6 +1448,18 @@ pub(crate) fn is_order_unpaid(order: &Order) -> bool {
         && !s.contains("超时")
 }
 
+pub(crate) fn matches_order_search(order: &Order, raw_query: &str) -> bool {
+    let query = raw_query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    order.order_id.to_lowercase().contains(&query)
+        || order.item_info.name.to_lowercase().contains(&query)
+        || order.item_info.screen_name.to_lowercase().contains(&query)
+        || order.item_info.sku_name.to_lowercase().contains(&query)
+        || order.sub_status_name.to_lowercase().contains(&query)
+}
+
 fn short_order_type_label(order_type: i32) -> &'static str {
     match order_type {
         1 => "票务",
@@ -1438,8 +1520,8 @@ pub(crate) fn normalize_order_thumb_url(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_order_time, is_order_unpaid, normalize_order_thumb_url, render_order_card,
-        OrderListFrameActions, OrderPalette,
+        format_order_time, is_order_unpaid, matches_order_search, normalize_order_thumb_url,
+        render_order_card, OrderListFrameActions, OrderPalette,
     };
     use common::show_orderlist::{ItemInfo, Order};
     use eframe::egui;
@@ -1540,6 +1622,12 @@ mod tests {
             sub_status_name: "待支付".to_string(),
             ..Default::default()
         };
+
+        assert!(matches_order_search(&sample_order, ""));
+        assert!(matches_order_search(&sample_order, "00000003"));
+        assert!(matches_order_search(&sample_order, "动漫嘉年华"));
+        assert!(matches_order_search(&sample_order, "vip"));
+        assert!(!matches_order_search(&sample_order, "不存在的活动"));
 
         let ctx = egui::Context::default();
         let cache = HashMap::new();

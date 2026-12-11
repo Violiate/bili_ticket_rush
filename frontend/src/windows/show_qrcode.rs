@@ -346,6 +346,8 @@ fn render_pay_window(
     actions
 }
 
+const PAY_EXPIRE_WINDOW_SECS: u64 = 15 * 60;
+
 fn render_success_hero_header(
     ui: &mut egui::Ui,
     item: &PayQrItem,
@@ -354,12 +356,32 @@ fn render_success_hero_header(
     palette: &PayPalette,
     actions: &mut PayModalActions,
 ) {
-    let (wait_bg, wait_fg, wait_suffix) = if waited_secs >= 420 {
-        (palette.red_soft, palette.red, "请立即支付")
-    } else if waited_secs >= 180 {
-        (palette.amber_soft, palette.amber, "即将超时")
+    let remaining_secs = PAY_EXPIRE_WINDOW_SECS.saturating_sub(waited_secs);
+    let progress = (remaining_secs as f32 / PAY_EXPIRE_WINDOW_SECS as f32).clamp(0.0, 1.0);
+    let (wait_bg, wait_fg, wait_label) = if remaining_secs == 0 {
+        (
+            palette.red_soft,
+            palette.red,
+            "已超 15 分钟 · 请核对订单是否超时".to_string(),
+        )
+    } else if remaining_secs <= 180 {
+        (
+            palette.red_soft,
+            palette.red,
+            format!("剩余约 {} · 请立即支付", format_waited_secs(remaining_secs)),
+        )
+    } else if remaining_secs <= 480 {
+        (
+            palette.amber_soft,
+            palette.amber,
+            format!("剩余约 {} · 建议尽快支付", format_waited_secs(remaining_secs)),
+        )
     } else {
-        (palette.amber_soft, palette.amber, "建议尽快支付")
+        (
+            palette.emerald_soft,
+            palette.emerald,
+            format!("参考有效期剩 {} · 建议尽快支付", format_waited_secs(remaining_secs)),
+        )
     };
 
     egui::Frame::none()
@@ -389,7 +411,7 @@ fn render_success_hero_header(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(
-                        RichText::new("下单成功！请尽快扫码完成支付")
+                        RichText::new("订单待支付，请尽快扫码完成付款")
                             .size(15.0)
                             .strong()
                             .color(palette.text_primary),
@@ -402,12 +424,7 @@ fn render_success_hero_header(
                             palette.emerald_soft,
                             palette.emerald,
                         );
-                        render_pill(
-                            ui,
-                            &format!("已等待 {} · {}", format_waited_secs(waited_secs), wait_suffix),
-                            wait_bg,
-                            wait_fg,
-                        );
+                        render_pill(ui, &wait_label, wait_bg, wait_fg);
                     });
                 });
 
@@ -434,6 +451,21 @@ fn render_success_hero_header(
                     });
                 }
             });
+
+            // 精致倒计时进度条（15分钟参考锁单窗口）
+            ui.add_space(7.0);
+            let bar_w = ui.available_width().max(80.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(bar_w, 4.0), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, Rounding::same(2.0), palette.divider);
+            if progress > 0.0 {
+                let fill_rect = egui::Rect::from_min_size(
+                    bar_rect.min,
+                    Vec2::new((bar_rect.width() * progress).max(4.0), bar_rect.height()),
+                );
+                painter.rect_filled(fill_rect, Rounding::same(2.0), wait_fg);
+            }
             if queue_len > 1 && !is_wide_header {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {

@@ -315,7 +315,7 @@ impl Myapp {
             }
         };
 
-        let custom_config =
+        let mut custom_config =
             match serde_json::from_value::<CustomConfig>(config["custom_config"].clone()) {
                 Ok(cfg) => cfg,
                 Err(e) => {
@@ -323,6 +323,7 @@ impl Myapp {
                     CustomConfig::new()
                 }
             };
+        custom_config.clamp_tuning_bounds();
 
         let random_value = generate_random_string(8);
         let base_default_ua = format!(
