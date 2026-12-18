@@ -87,6 +87,13 @@ pub struct AccountSwitch {
     pub switch: bool,
 }
 
+enum AccountRemovalReason<'a> {
+    RemoteSignoutOk,
+    RemoteSignoutFailed(&'a str),
+    RemoteSignoutSubmitFailed(&'a str),
+    LocalOnly,
+}
+
 pub struct Myapp {
     pub app: String,
     pub version: String,
@@ -1041,12 +1048,14 @@ impl Myapp {
                 account,
             })) {
             Ok(_) => {
-                log::info!("正在登出账号 {}...", uid);
+                log::debug!("正在提交账号 {} 的远端登出请求...", uid);
             }
             Err(e) => {
                 self.signout_pending_uids.remove(&uid);
-                log::warn!("提交远端登出任务失败，直接从本地移除账号 {}: {}", uid, e);
-                self.remove_account_locally(uid);
+                self.remove_account_locally_with_reason(
+                    uid,
+                    AccountRemovalReason::RemoteSignoutSubmitFailed(&e),
+                );
             }
         }
     }
@@ -1100,6 +1109,24 @@ impl Myapp {
     }
 
     pub fn remove_account_locally(&mut self, uid: i64) {
+        self.remove_account_locally_with_reason(uid, AccountRemovalReason::LocalOnly);
+    }
+
+    fn remove_account_locally_with_reason(
+        &mut self,
+        uid: i64,
+        reason: AccountRemovalReason<'_>,
+    ) {
+        let account_label = self
+            .account_manager
+            .accounts
+            .iter()
+            .find(|a| a.uid == uid)
+            .map(|a| a.name.trim())
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("{} ({})", n, uid))
+            .unwrap_or_else(|| uid.to_string());
+
         self.task_manager.cancel_tasks_for_uid(uid);
         self.account_manager.accounts.retain(|a| a.uid != uid);
         self.initializing_account_uids.remove(&uid);
@@ -1163,17 +1190,49 @@ impl Myapp {
 
         self.account_buyers_cache.remove(&uid);
         self.settings_buyer_refresh_tasks.remove(&uid);
-        if self
+        let removed_default_buyers = self
             .custom_config
             .default_buyers_by_uid
             .remove(&uid.to_string())
-            .is_some()
-        {
-            let _ = save_config(&mut self.config, None, Some(&self.custom_config), None);
+            .is_some();
+        if removed_default_buyers {
+            if let Ok(val) = serde_json::to_value(&self.custom_config) {
+                self.config["custom_config"] = val;
+            }
         }
-        let _ = self.config.delete_account(uid);
-        log::info!("账号 {} 已移除", uid);
-        self.show_success(format!("账号 {} 已移除", uid));
+        let deleted = self.config.delete_account(uid);
+        if !deleted && removed_default_buyers {
+            if let Err(e) = self.config.save_config() {
+                log::error!("保存默认购票人清理结果失败: {}", e);
+            }
+        }
+
+        match reason {
+            AccountRemovalReason::RemoteSignoutOk => {
+                log::info!("账号 {} 已登出并移除", account_label);
+                self.show_success(format!("账号 {} 已登出并移除", account_label));
+            }
+            AccountRemovalReason::RemoteSignoutFailed(err) => {
+                log::warn!(
+                    "账号 {} 远端登出未成功（{}），已从本地移除",
+                    account_label,
+                    err
+                );
+                self.show_success(format!("账号 {} 已从本地移除", account_label));
+            }
+            AccountRemovalReason::RemoteSignoutSubmitFailed(err) => {
+                log::warn!(
+                    "提交远端登出任务失败（{}），已直接从本地移除账号 {}",
+                    err,
+                    account_label
+                );
+                self.show_success(format!("账号 {} 已从本地移除", account_label));
+            }
+            AccountRemovalReason::LocalOnly => {
+                log::info!("账号 {} 已移除", account_label);
+                self.show_success(format!("账号 {} 已移除", account_label));
+            }
+        }
     }
 
     pub fn add_log(&mut self, message: &str) {
@@ -1472,14 +1531,12 @@ impl Myapp {
                 }
                 TaskResult::SignoutAccountResult(signout_res) => {
                     self.signout_pending_uids.remove(&signout_res.uid);
-                    if !signout_res.remote_success {
-                        log::warn!(
-                            "账号 {} 远端登出未成功（{}），已强制从本地移除",
-                            signout_res.uid,
-                            signout_res.message
-                        );
-                    }
-                    self.remove_account_locally(signout_res.uid);
+                    let reason = if signout_res.remote_success {
+                        AccountRemovalReason::RemoteSignoutOk
+                    } else {
+                        AccountRemovalReason::RemoteSignoutFailed(&signout_res.message)
+                    };
+                    self.remove_account_locally_with_reason(signout_res.uid, reason);
                 }
                 TaskResult::AddBuyerResult(buyer_res) => {
                     let is_active = self.add_buyer_active_task_id.as_deref()

@@ -24,6 +24,9 @@ use crate::show_orderlist::get_orderlist;
 const MAX_RECENT_TASKS: usize = 50;
 const MAX_CONFIRM_RETRY: usize = 4;
 const MAX_FAKE_CHECK_POLLS: usize = 5;
+const MODE2_DEFAULT_PER_TICKET_RETRY: u32 = 30;
+const MAX_CONSECUTIVE_OPAQUE_UNKNOWN_ERRORS: u32 = 30;
+const TOKEN_PROGRESS_RESET_THRESHOLD: Duration = Duration::from_secs(15);
 
 struct GrabTaskEntry {
     info_seed: RunningTaskInfo,
@@ -176,6 +179,14 @@ fn contains_retry_hint_message(msg: &str) -> bool {
         "过快",
         "限流",
         "限速",
+        "开小差",
+        "系统繁忙",
+        "系统异常",
+        "服务繁忙",
+        "人数过多",
+        "太火爆",
+        "超时",
+        "网络异常",
         "库存不足",
         "余票不足",
         "售罄",
@@ -299,7 +310,8 @@ pub(crate) fn classify_confirm_order_error(
     // Layer 1：已知错误码优先（不受消息文案干扰）
     if let Some(code) = failure.code {
         match code {
-            100001 | 100009 | 429 | 412 | 900001 | 219 | 221 | 3 => {
+            100001 | 100009 | 429 | 412 | 900001 | 219 | 221 | 3 | 80110343 | 500 | 502 | 503
+            | 504 => {
                 return GrabOutcome::ConfirmFailed;
             }
             100041 | 100044 | 100050 | 100051 | 900002 => {
@@ -404,6 +416,73 @@ fn is_token_expired_message(msg: &str) -> bool {
         || msg.contains("订单准备过期")
 }
 
+/// 已知的瞬时/限流/拥堵/库存波动/网关错误码（此类错误在持续抢票模式下绝不触发未知错误熔断）
+pub(crate) fn is_known_transient_create_order_code(code: i32) -> bool {
+    matches!(
+        code,
+        100001
+            | 429
+            | 900001
+            | 221
+            | 80110343
+            | 100009
+            | 211
+            | 219
+            | ERR_DEGRADED_BBR
+            | 100034
+            | 3
+            | 412
+            | 737
+            | 500
+            | 502
+            | 503
+            | 504
+            | ERR_NETWORK
+            | ERR_PARSE
+    )
+}
+
+/// 判断是否属于「未知且无任何重试/拥堵提示」的不透明错误：
+/// 用于持续抢票模式下的安全熔断，防止遇到未收录的新永久业务拦截码时无限空转。
+pub(crate) fn is_opaque_unknown_create_order_error(code: i32, msg: &str) -> bool {
+    !is_known_transient_create_order_code(code) && !contains_retry_hint_message(msg.trim())
+}
+
+/// 判断获取 token（prepare）阶段的错误是否属于瞬时限流/网络波动，
+/// 在持续抢票模式下不应计入连续失败上限。
+pub(crate) fn is_transient_prepare_error(code: i32, msg: &str) -> bool {
+    matches!(
+        code,
+        100001 | 100009 | 429 | 412 | 900001 | 80110343 | 500 | 502 | 503 | 504 | -1001 | -1002
+    ) || contains_retry_hint_message(msg.trim())
+}
+
+/// 计算单次 `try_create_order` 的最大重试次数：
+/// - `None`：定时/直接模式开启持续抢票，仅在成功、致命错误、不透明未知错误熔断或手动取消时停止
+/// - `Some(n)`：有限重试模式（自定义 10..=2000），或捡漏模式单票种切换阈值（防止卡死在单一无票票种）
+pub(crate) fn resolve_order_retry_limit(
+    grab_mode: u8,
+    unlimited_order_retry: bool,
+    max_retry_count: u32,
+) -> Option<u32> {
+    let clamped = max_retry_count.clamp(
+        common::utility::MIN_ORDER_RETRY_COUNT,
+        common::utility::MAX_ORDER_RETRY_COUNT,
+    );
+    if grab_mode == 2 {
+        let per_ticket = if unlimited_order_retry {
+            MODE2_DEFAULT_PER_TICKET_RETRY
+        } else {
+            (clamped / 2).clamp(10, 60)
+        };
+        Some(per_ticket)
+    } else if unlimited_order_retry {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
 pub(crate) fn classify_create_order_error(
     code: i32,
     msg: &str,
@@ -411,8 +490,8 @@ pub(crate) fn classify_create_order_error(
 ) -> CreateOrderErrorAction {
     // Layer 1：已知错误码严格按码表处理（绝不受消息文案干扰）
     match code {
-        100001 | 429 | 900001 | 221 => {
-            log::info!("B站限速({})，正常现象，稍后重试", code);
+        100001 | 429 | 900001 | 221 | 80110343 => {
+            log::info!("B站限速/拥堵({})，正常现象，稍后重试", code);
             return CreateOrderErrorAction::Retry(Duration::from_millis(300));
         }
         100009 => {
@@ -434,6 +513,10 @@ pub(crate) fn classify_create_order_error(
         3 => {
             log::info!("抢票速度过快，即将被硬控5秒，暂停4.8秒");
             return CreateOrderErrorAction::Retry(Duration::from_millis(4800));
+        }
+        500 | 502 | 503 | 504 => {
+            log::warn!("B站服务端临时繁忙/网关波动(HTTP {})，稍后重试", code);
+            return CreateOrderErrorAction::Retry(default_delay);
         }
         100041 | 100044 | 100050 | 100051 | 900002 => {
             log::info!("token失效或需重新准备({})，即将重新获取token", code);
@@ -577,7 +660,10 @@ pub(crate) fn classify_createstatus_response(
     has_order_id: bool,
 ) -> OrderVerifyOutcome {
     if let Some((err_code, err_msg)) = extract_api_error(check_result) {
-        let is_pending = matches!(err_code, 100012 | 100001 | 900001 | 900002 | 429)
+        let is_pending = matches!(
+            err_code,
+            100012 | 100001 | 900001 | 900002 | 429 | 80110343 | 502 | 503 | 504
+        )
             || err_msg.contains("排队")
             || err_msg.contains("处理中")
             || err_msg.contains("创建中")
@@ -642,7 +728,10 @@ pub(crate) fn extract_verified_pay_param(
 }
 
 pub(crate) fn is_transient_mode2_token_error(code: i64) -> bool {
-    matches!(code, 100001 | 100009 | 100017 | 429 | 412 | -1001 | -1002)
+    matches!(
+        code,
+        100001 | 100009 | 100017 | 429 | 412 | 80110343 | 502 | 503 | 504 | -1001 | -1002
+    )
 }
 
 pub(crate) fn has_actionable_risk_verification(risk_param: &TokenRiskParam) -> bool {
@@ -1434,7 +1523,7 @@ impl TaskManager for TaskManagerImpl {
                                                     },
                                                 ),
                                                 Err(e) => {
-                                                    log::warn!(
+                                                    log::debug!(
                                                         "账号 {} 远程退出登录失败: {}",
                                                         uid,
                                                         e
@@ -1594,7 +1683,7 @@ impl TaskManager for TaskManagerImpl {
 
         match request {
             TaskRequest::GrabTicketRequest(mut grab_req) => {
-                log::info!("提交抢票任务 ID: {}", task_id);
+                log::debug!("已入队抢票任务 ID: {}", task_id);
                 grab_req.task_id = task_id.clone();
 
                 let seq = self.seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1997,7 +2086,7 @@ async fn execute_grab_ticket_task(
 
             run_direct_grab_loop(
                 "定时抢票模式",
-                5,
+                10,
                 cookie_manager,
                 cpdd,
                 &project_id,
@@ -2571,10 +2660,12 @@ async fn run_direct_grab_loop(
         match token_result {
             Ok((token, ptoken)) => {
                 consecutive_captcha_ok = 0;
+                let token_acquired_at = Instant::now();
                 log::info!("获取抢票token成功！");
                 log::debug!("token长度={}, ptoken长度={}", token.len(), ptoken.len());
 
                 let mut confirm_retry_count: usize = 0;
+                let mut refreshed_naturally = false;
 
                 'confirm_loop: loop {
                     if is_cancelled(cancel_flag, cancel_rx) {
@@ -2635,7 +2726,12 @@ async fn run_direct_grab_loop(
                             return;
                         }
                         GrabOutcome::RetryLimitReached => {
-                            let max_retry = custom_config.max_retry_count.clamp(10, 200);
+                            let max_retry = resolve_order_retry_limit(
+                                grab_ticket_req.grab_mode,
+                                custom_config.unlimited_order_retry,
+                                custom_config.max_retry_count,
+                            )
+                            .unwrap_or(custom_config.max_retry_count);
                             let msg = format!("下单失败，已达最大重试次数({})", max_retry);
                             log::error!("{}，退出{}", msg, mode_name);
                             emit_grab_failure(
@@ -2654,6 +2750,10 @@ async fn run_direct_grab_loop(
                             return;
                         }
                         GrabOutcome::NeedRefreshToken => {
+                            if token_acquired_at.elapsed() >= TOKEN_PROGRESS_RESET_THRESHOLD {
+                                // 持续抢票达到正常周期后 token 自然过期，属正常续期而非失败
+                                refreshed_naturally = true;
+                            }
                             log::warn!("token已失效，准备重新获取token...");
                             break 'confirm_loop;
                         }
@@ -2685,16 +2785,20 @@ async fn run_direct_grab_loop(
                     }
                 }
 
-                token_retry_count += 1;
-                if token_retry_count >= max_token_retry {
-                    let msg = format!(
-                        "token刷新/确认订单重试已达上限({})，退出{}",
-                        max_token_retry, mode_name
-                    );
-                    log::error!("{}", msg);
-                    emit_grab_failure(result_tx, task_id, uid, project_id, account_name, &msg);
-                    set_final_outcome(final_outcome, TaskStatus::Failed(msg.clone()), msg);
-                    return;
+                if refreshed_naturally {
+                    token_retry_count = 0;
+                } else {
+                    token_retry_count += 1;
+                    if token_retry_count >= max_token_retry {
+                        let msg = format!(
+                            "token刷新/确认订单连续失败已达上限({})，退出{}",
+                            max_token_retry, mode_name
+                        );
+                        log::error!("{}", msg);
+                        emit_grab_failure(result_tx, task_id, uid, project_id, account_name, &msg);
+                        set_final_outcome(final_outcome, TaskStatus::Failed(msg.clone()), msg);
+                        return;
+                    }
                 }
                 if cancellable_sleep(Duration::from_millis(300), cancel_flag, cancel_rx).await {
                     log::info!("任务已取消，退出{}", mode_name);
@@ -2836,8 +2940,8 @@ async fn run_direct_grab_loop(
                             }
                         }
                     };
-                    log::error!("{}", reason);
                     if is_fatal {
+                        log::error!("{}", reason);
                         emit_grab_failure(
                             result_tx,
                             task_id,
@@ -2854,6 +2958,29 @@ async fn run_direct_grab_loop(
                         return;
                     }
 
+                    if custom_config.unlimited_order_retry
+                        && is_transient_prepare_error(risk_param.code, &risk_param.message)
+                    {
+                        log::warn!(
+                            "获取token遇到B站限流/临时波动({})：{}，稍后继续重试",
+                            risk_param.code,
+                            risk_param.message
+                        );
+                        if cancellable_sleep(
+                            Duration::from_millis(500),
+                            cancel_flag,
+                            cancel_rx,
+                        )
+                        .await
+                        {
+                            log::info!("任务已取消，退出{}", mode_name);
+                            set_final_outcome(final_outcome, TaskStatus::Cancelled, "任务已取消");
+                            return;
+                        }
+                        continue 'token_loop;
+                    }
+
+                    log::error!("{}", reason);
                     token_retry_count += 1;
                     if token_retry_count >= max_token_retry {
                         emit_grab_failure(
@@ -2980,16 +3107,11 @@ async fn try_create_order(
     live_push_config: &Arc<RwLock<PushConfig>>,
     push_config_updated: &Arc<AtomicBool>,
 ) -> GrabOutcome {
-    let base_max_retry = grab_ticket_req
-        .biliticket
-        .config
-        .max_retry_count
-        .clamp(10, 200);
-    let max_order_retry: u32 = if grab_ticket_req.grab_mode == 2 {
-        (base_max_retry / 2).max(10)
-    } else {
-        base_max_retry
-    };
+    let max_order_retry_opt = resolve_order_retry_limit(
+        grab_ticket_req.grab_mode,
+        grab_ticket_req.biliticket.config.unlimited_order_retry,
+        grab_ticket_req.biliticket.config.max_retry_count,
+    );
     let order_retry_delay = Duration::from_millis(
         grab_ticket_req
             .biliticket
@@ -2999,6 +3121,7 @@ async fn try_create_order(
     );
 
     let mut order_retry_count: u32 = 0;
+    let mut consecutive_opaque_unknown: Option<(i32, u32)> = None;
     let mut need_retry = false;
     let mut pay_money_override: Option<i64> = None;
 
@@ -3267,6 +3390,7 @@ async fn try_create_order(
                         last_check_err
                     );
                 }
+                consecutive_opaque_unknown = None;
                 order_retry_delay
             }
             Err(failure) => {
@@ -3284,7 +3408,42 @@ async fn try_create_order(
                     &failure.message,
                     order_retry_delay,
                 ) {
-                    CreateOrderErrorAction::Retry(delay) => delay,
+                    CreateOrderErrorAction::Retry(delay) => {
+                        if max_order_retry_opt.is_none()
+                            && is_opaque_unknown_create_order_error(
+                                failure.code,
+                                &failure.message,
+                            )
+                        {
+                            let next_streak = match consecutive_opaque_unknown {
+                                Some((prev_code, streak)) if prev_code == failure.code => {
+                                    streak.saturating_add(1)
+                                }
+                                _ => 1,
+                            };
+                            consecutive_opaque_unknown = Some((failure.code, next_streak));
+                            if next_streak >= MAX_CONSECUTIVE_OPAQUE_UNKNOWN_ERRORS {
+                                let detail = if failure.message.trim().is_empty() {
+                                    format!(
+                                        "连续 {} 次返回同一未知错误码({})，疑似不可恢复限制，已自动停止任务（可提 issue 反馈该错误码）",
+                                        next_streak, failure.code
+                                    )
+                                } else {
+                                    format!(
+                                        "连续 {} 次返回同一未知错误码({})：{}，疑似不可恢复限制，已自动停止任务（可提 issue 反馈该错误码）",
+                                        next_streak,
+                                        failure.code,
+                                        failure.message.trim()
+                                    )
+                                };
+                                log::error!("{}", detail);
+                                return GrabOutcome::FatalError(detail);
+                            }
+                        } else {
+                            consecutive_opaque_unknown = None;
+                        }
+                        delay
+                    }
                     CreateOrderErrorAction::NeedRefreshToken => {
                         return GrabOutcome::NeedRefreshToken;
                     }
@@ -3296,17 +3455,24 @@ async fn try_create_order(
             }
         };
 
-        order_retry_count += 1;
-        if order_retry_count >= max_order_retry {
-            if grab_ticket_req.grab_mode == 2 {
-                log::warn!(
-                    "捡漏模式下单已达本票种最大重试次数({})，放弃该票种继续检测其他票种",
-                    max_order_retry
-                );
-            } else {
-                log::error!("下单失败，已达最大重试次数({})，停止本任务", max_order_retry);
+        order_retry_count = order_retry_count.saturating_add(1);
+        if let Some(max_order_retry) = max_order_retry_opt {
+            if order_retry_count >= max_order_retry {
+                if grab_ticket_req.grab_mode == 2 {
+                    log::warn!(
+                        "捡漏模式下单已达本票种最大重试次数({})，放弃该票种继续检测其他票种",
+                        max_order_retry
+                    );
+                } else {
+                    log::error!("下单失败，已达最大重试次数({})，停止本任务", max_order_retry);
+                }
+                return GrabOutcome::RetryLimitReached;
             }
-            return GrabOutcome::RetryLimitReached;
+        } else if order_retry_count % 100 == 0 {
+            log::info!(
+                "已持续尝试下单 {} 次，仍在等待放票/解除限流（如需停止请点击取消任务）",
+                order_retry_count
+            );
         }
 
         if cancellable_sleep(retry_sleep, cancel_flag, cancel_rx).await {
@@ -3984,5 +4150,65 @@ mod tests {
             ..Default::default()
         };
         assert!(!has_actionable_risk_verification(&non_401));
+    }
+
+    #[test]
+    fn continuous_retry_policy_and_hot_congestion_classification() {
+        let default_delay = Duration::from_millis(400);
+
+        // Mode 0 & Mode 1 with unlimited_order_retry=true => no hard retry cap (None)
+        assert_eq!(resolve_order_retry_limit(0, true, 30), None);
+        assert_eq!(resolve_order_retry_limit(1, true, 200), None);
+
+        // Mode 0 & Mode 1 with unlimited_order_retry=false => clamped custom limit 10..=2000
+        assert_eq!(resolve_order_retry_limit(0, false, 5), Some(10));
+        assert_eq!(resolve_order_retry_limit(0, false, 500), Some(500));
+        assert_eq!(resolve_order_retry_limit(1, false, 9999), Some(2000));
+
+        // Mode 2 (捡漏模式) always keeps a bounded per-ticket rotation cap so it never starves other SKUs
+        assert_eq!(
+            resolve_order_retry_limit(2, true, 30),
+            Some(MODE2_DEFAULT_PER_TICKET_RETRY)
+        );
+        assert_eq!(resolve_order_retry_limit(2, false, 40), Some(20));
+        assert_eq!(resolve_order_retry_limit(2, false, 2000), Some(60));
+
+        // Hot congestion 80110343 and gateway 502/503/504 are recognized as known transient errors
+        assert_eq!(
+            classify_create_order_error(80110343, "前方拥堵，请重试", default_delay),
+            CreateOrderErrorAction::Retry(Duration::from_millis(300))
+        );
+        for gw_code in [500, 502, 503, 504] {
+            assert_eq!(
+                classify_create_order_error(gw_code, "", default_delay),
+                CreateOrderErrorAction::Retry(default_delay)
+            );
+            assert!(!is_opaque_unknown_create_order_error(gw_code, ""));
+        }
+        assert!(is_transient_mode2_token_error(80110343));
+        assert!(is_transient_mode2_token_error(502));
+
+        // Opaque unknown error fuse distinguishes known/hinted transient errors from opaque unknown codes
+        assert!(!is_opaque_unknown_create_order_error(429, ""));
+        assert!(!is_opaque_unknown_create_order_error(100001, ""));
+        assert!(!is_opaque_unknown_create_order_error(900001, ""));
+        assert!(!is_opaque_unknown_create_order_error(100009, ""));
+        assert!(!is_opaque_unknown_create_order_error(80110343, "前方拥堵"));
+        assert!(!is_opaque_unknown_create_order_error(
+            80999999,
+            "系统开小差了，请稍后再试"
+        ));
+        assert!(is_opaque_unknown_create_order_error(
+            80999999,
+            "自定义未知业务拦截"
+        ));
+        assert!(is_opaque_unknown_create_order_error(80999999, ""));
+
+        // Prepare transient error recognition in continuous grab mode
+        assert!(is_transient_prepare_error(429, ""));
+        assert!(is_transient_prepare_error(80110343, "前方拥堵"));
+        assert!(is_transient_prepare_error(502, ""));
+        assert!(is_transient_prepare_error(999999, "当前排队人数过多"));
+        assert!(!is_transient_prepare_error(100080, "参数错误"));
     }
 }

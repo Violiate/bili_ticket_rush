@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_DEFAULT_BUYERS_PER_ACCOUNT: usize = 2;
 pub const MAX_RECENT_PROJECTS: usize = 6;
+pub const MIN_ORDER_RETRY_COUNT: u32 = 10;
+pub const MAX_ORDER_RETRY_COUNT: u32 = 2000;
 
 fn default_grab_interval_ms() -> u64 {
     2000
@@ -71,8 +73,10 @@ pub struct CustomConfig {
     pub alert_on_success: bool, // 抢票成功时发出系统提示音提醒
     #[serde(default = "default_grab_interval_ms")]
     pub grab_interval_ms: u64, // 抢票/捡漏轮询间隔(ms)
+    #[serde(default = "default_true")]
+    pub unlimited_order_retry: bool, // 定时/直接抢票持续重试直到成功、致命错误或手动停止
     #[serde(default = "default_max_retry_count")]
-    pub max_retry_count: u32, // 最大重试次数
+    pub max_retry_count: u32, // 有限重试模式下的最大重试次数（10..=2000）
     #[serde(default = "default_order_retry_delay_ms")]
     pub order_retry_delay_ms: u64, // 下单重试延迟(ms)
 }
@@ -95,6 +99,7 @@ impl Default for CustomConfig {
             recent_projects: Vec::new(),
             alert_on_success: true,
             grab_interval_ms: default_grab_interval_ms(),
+            unlimited_order_retry: true,
             max_retry_count: default_max_retry_count(),
             order_retry_delay_ms: default_order_retry_delay_ms(),
         }
@@ -203,7 +208,9 @@ impl CustomConfig {
     /// 钳位抢票轮询与重试微调参数到安全区间，防止异常配置引发高频风控或 0ms 死循环
     pub fn clamp_tuning_bounds(&mut self) {
         self.grab_interval_ms = self.grab_interval_ms.clamp(500, 10_000);
-        self.max_retry_count = self.max_retry_count.clamp(10, 200);
+        self.max_retry_count = self
+            .max_retry_count
+            .clamp(MIN_ORDER_RETRY_COUNT, MAX_ORDER_RETRY_COUNT);
         self.order_retry_delay_ms = self.order_retry_delay_ms.clamp(200, 3_000);
         self.default_grab_mode = self.default_grab_mode.min(2);
     }
@@ -253,6 +260,7 @@ impl fmt::Debug for CustomConfig {
             .field("recent_projects_len", &self.recent_projects.len())
             .field("alert_on_success", &self.alert_on_success)
             .field("grab_interval_ms", &self.grab_interval_ms)
+            .field("unlimited_order_retry", &self.unlimited_order_retry)
             .field("max_retry_count", &self.max_retry_count)
             .field("order_retry_delay_ms", &self.order_retry_delay_ms)
             .finish()
@@ -274,13 +282,14 @@ mod tests {
         assert!(cfg.default_buyers_by_uid.is_empty());
         assert_eq!(cfg.default_grab_mode, 0);
         assert_eq!(cfg.grab_interval_ms, 2000);
+        assert!(cfg.unlimited_order_retry);
         assert_eq!(cfg.max_retry_count, 60);
         assert_eq!(cfg.order_retry_delay_ms, 400);
     }
 
     #[test]
     fn deserializes_legacy_partial_json_and_alias() {
-        let legacy = r#"{"enable_custom_ua": true, "custom_ua": "MyUA/1.0", "captcha_mode": 1}"#;
+        let legacy = r#"{"enable_custom_ua": true, "custom_ua": "MyUA/1.0", "captcha_mode": 1, "max_retry_count": 30}"#;
         let cfg: CustomConfig = serde_json::from_str(legacy).expect("legacy json should parse");
         assert!(cfg.open_custom_ua);
         assert_eq!(cfg.custom_ua, "MyUA/1.0");
@@ -288,7 +297,9 @@ mod tests {
         assert!(cfg.enable_default_buyers);
         assert!(cfg.alert_on_success);
         assert_eq!(cfg.grab_interval_ms, 2000);
-        assert_eq!(cfg.max_retry_count, 60);
+        // 旧配置未包含 unlimited_order_retry 时默认启用持续抢票，避免被历史残留 30 次上限截断
+        assert!(cfg.unlimited_order_retry);
+        assert_eq!(cfg.max_retry_count, 30);
         assert_eq!(cfg.order_retry_delay_ms, 400);
     }
 
@@ -322,7 +333,7 @@ mod tests {
         cfg.default_grab_mode = 99;
         cfg.clamp_tuning_bounds();
         assert_eq!(cfg.grab_interval_ms, 500);
-        assert_eq!(cfg.max_retry_count, 200);
+        assert_eq!(cfg.max_retry_count, MAX_ORDER_RETRY_COUNT);
         assert_eq!(cfg.order_retry_delay_ms, 200);
         assert_eq!(cfg.default_grab_mode, 2);
     }

@@ -1392,10 +1392,15 @@ pub async fn create_order(
 
     log::debug!("createV2 实际协议版本: {:?}", response.version());
     if response.status() != 200 {
-        log::error!("createV2 HTTP 失败: {}", response.status());
-        return Err(CreateOrderFailure::from_code(
-            response.status().as_u16() as i32
-        ));
+        let status = response.status();
+        let status_code = status.as_u16() as i32;
+        // 429/412/5xx 由上层 classify_create_order_error 统一输出结构化提示，避免双倍刷屏及误弹红条
+        if matches!(status_code, 429 | 412 | 500 | 502 | 503 | 504) {
+            log::debug!("createV2 HTTP 临时非200响应: {}", status);
+        } else {
+            log::error!("createV2 HTTP 失败: {}", status);
+        }
+        return Err(CreateOrderFailure::from_code(status_code));
     }
 
     let text = response.text().await.map_err(|e| {

@@ -979,11 +979,39 @@ fn render_grab_tuning_settings(
             });
             ui.end_row();
 
+            grid_label(ui, "持续抢票模式：", palette);
+            ui.vertical(|ui| {
+                let resp = ui.checkbox(
+                    &mut app.custom_config.unlimited_order_retry,
+                    egui::RichText::new("不限下单重试次数（推荐热门场次）")
+                        .size(13.0)
+                        .color(palette.text_primary),
+                );
+                if resp.changed() {
+                    dirty = true;
+                    *should_auto_save = true;
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "开启后，定时/直接抢票遇到限流、拥堵或库存不足将持续重试，仅在成功、致命错误或手动取消时停止",
+                    )
+                    .size(11.5)
+                    .color(palette.text_hint),
+                );
+            });
+            ui.end_row();
+
             grid_label(ui, "下单最大重试次数：", palette);
             ui.vertical(|ui| {
-                let resp = ui.add(
-                    egui::Slider::new(&mut app.custom_config.max_retry_count, 10..=200)
-                        .suffix(" 次"),
+                let enabled = !app.custom_config.unlimited_order_retry;
+                let resp = ui.add_enabled(
+                    enabled,
+                    egui::Slider::new(
+                        &mut app.custom_config.max_retry_count,
+                        common::utility::MIN_ORDER_RETRY_COUNT
+                            ..=common::utility::MAX_ORDER_RETRY_COUNT,
+                    )
+                    .suffix(" 次"),
                 );
                 if resp.changed() {
                     dirty = true;
@@ -992,8 +1020,13 @@ fn render_grab_tuning_settings(
                 {
                     *should_auto_save = true;
                 }
+                let hint = if app.custom_config.unlimited_order_retry {
+                    "已开启持续抢票（不限次数）；捡漏模式自动按单票种 30 次轮换，避免卡死在单一无票票种"
+                } else {
+                    "关闭持续抢票后生效（10~2000 次）；达到上限自动停止本次抢票任务"
+                };
                 ui.label(
-                    egui::RichText::new("默认 60 次；单次抢票任务中遇到余票冲突时的最大重试上限")
+                    egui::RichText::new(hint)
                         .size(11.5)
                         .color(palette.text_hint),
                 );
@@ -1036,6 +1069,7 @@ fn render_grab_tuning_settings(
         .clicked()
     {
         app.custom_config.grab_interval_ms = 2000;
+        app.custom_config.unlimited_order_retry = true;
         app.custom_config.max_retry_count = 60;
         app.custom_config.order_retry_delay_ms = 400;
         dirty = true;

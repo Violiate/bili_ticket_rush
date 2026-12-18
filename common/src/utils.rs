@@ -308,7 +308,7 @@ impl Config {
 
         match self.save_config_to_path(path) {
             Ok(()) => {
-                log::info!("删除账号成功: UID {}", uid);
+                log::debug!("已从本地配置移除账号: UID {}", uid);
                 true
             }
             Err(e) => {

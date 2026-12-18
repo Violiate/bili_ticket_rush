@@ -199,7 +199,7 @@ pub async fn add_account_async(cookie: &str, client: &Client, ua: &str) -> Resul
         .unwrap_or("未知用户")
         .to_string();
 
-    log::info!("添加账号成功: UID {}", uid);
+    log::debug!("拉取账号信息成功: UID {}", uid);
 
     Ok(Account {
         uid,
@@ -375,7 +375,7 @@ async fn signout_account_parts(
         || json.get("status").and_then(|v| v.as_bool()) == Some(true);
 
     if ok {
-        log::info!("账号 UID {} 退出登录成功", uid);
+        log::debug!("账号 UID {} 远端退出登录接口返回成功", uid);
         Ok(true)
     } else {
         let msg = json
