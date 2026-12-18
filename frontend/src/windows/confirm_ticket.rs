@@ -1606,6 +1606,7 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: &i64) {
                     biliticket: biliticket_snapshot,
                     local_captcha: app.local_captcha.clone(),
                     skip_words: app.skip_words.clone(),
+                    mode2_filter: common::taskmanager::Mode2Filter::default(),
                 };
                 log::debug!("提交抢票任务: {:?}", grab_ticket_request);
                 match app

@@ -66,6 +66,163 @@ pub enum TaskResult {
     ResolveShortUrlResult(ResolveShortUrlResult),
 }
 
+/// 捡漏模式精细化过滤条件：
+/// - `target_screen_ids`: 为空表示监控全部场次；非空表示仅监控命中的场次 ID
+/// - `min_price_fen` / `max_price_fen`: 票价区间（单位：分，闭区间 `[min, max]`）；`None` 表示该侧不限
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Mode2Filter {
+    pub target_screen_ids: Vec<usize>,
+    pub min_price_fen: Option<u64>,
+    pub max_price_fen: Option<u64>,
+}
+
+impl Mode2Filter {
+    /// 规范化过滤条件：去重并剔除无效 0 场次 ID；若最低价大于最高价则自动对调
+    pub fn normalized(&self) -> Self {
+        let mut screen_ids = Vec::with_capacity(self.target_screen_ids.len());
+        for &id in &self.target_screen_ids {
+            if id > 0 && !screen_ids.contains(&id) {
+                screen_ids.push(id);
+            }
+        }
+        let (min_price_fen, max_price_fen) = match (self.min_price_fen, self.max_price_fen) {
+            (Some(min), Some(max)) if min > max => (Some(max), Some(min)),
+            other => other,
+        };
+        Self {
+            target_screen_ids: screen_ids,
+            min_price_fen,
+            max_price_fen,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.target_screen_ids.is_empty()
+            && self.min_price_fen.is_none()
+            && self.max_price_fen.is_none()
+    }
+
+    pub fn has_price_filter(&self) -> bool {
+        self.min_price_fen.is_some() || self.max_price_fen.is_some()
+    }
+
+    /// 校验场次是否命中（空列表代表不限场次）
+    pub fn matches_screen(&self, screen_id: Option<usize>) -> bool {
+        if self.target_screen_ids.is_empty() {
+            return true;
+        }
+        screen_id.is_some_and(|id| self.target_screen_ids.contains(&id))
+    }
+
+    /// 校验票价（单位：分）是否落在闭区间内；开启票价过滤但票种缺少价格信息时保守跳过
+    pub fn matches_price(&self, price_fen: Option<usize>) -> bool {
+        if !self.has_price_filter() {
+            return true;
+        }
+        let Some(p) = price_fen.map(|v| v as u64) else {
+            return false;
+        };
+        let norm = self.normalized();
+        norm.min_price_fen.map_or(true, |min| p >= min)
+            && norm.max_price_fen.map_or(true, |max| p <= max)
+    }
+
+    /// 生成面向日志与 UI 状态条的简洁摘要文案
+    pub fn summary(&self) -> String {
+        let norm = self.normalized();
+        let screen_part = if norm.target_screen_ids.is_empty() {
+            "全部场次".to_string()
+        } else {
+            format!("指定 {} 个场次", norm.target_screen_ids.len())
+        };
+        let price_part = match (norm.min_price_fen, norm.max_price_fen) {
+            (None, None) => "票价不限".to_string(),
+            (Some(min), Some(max)) if min == max => {
+                format!("仅限 ¥{}", format_fen_compact(min))
+            }
+            (Some(min), Some(max)) => {
+                format!("¥{} ~ ¥{}", format_fen_compact(min), format_fen_compact(max))
+            }
+            (Some(min), None) => format!("¥{} 起", format_fen_compact(min)),
+            (None, Some(max)) => format!("¥{} 及以下", format_fen_compact(max)),
+        };
+        format!("{} · {}", screen_part, price_part)
+    }
+}
+
+/// 将分格式化为紧凑的元字符串（如 `10800 -> "108"`, `12850 -> "128.5"`, `9995 -> "99.95"`）
+pub fn format_fen_compact(fen: u64) -> String {
+    let yuan = fen / 100;
+    let rem = fen % 100;
+    if rem == 0 {
+        yuan.to_string()
+    } else if rem % 10 == 0 {
+        format!("{}.{}", yuan, rem / 10)
+    } else {
+        format!("{}.{:02}", yuan, rem)
+    }
+}
+
+/// 纯整数精确解析用户输入的元金额字符串为分（支持全角数字、前导 ¥/￥、最多 2 位小数）
+pub fn parse_price_yuan_to_fen(raw: &str) -> Result<Option<u64>, String> {
+    let normalized: String = raw
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect();
+    let trimmed = normalized
+        .trim()
+        .trim_start_matches(['¥', '￥'])
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let (int_part, frac_part) = match trimmed.split_once('.') {
+        Some((i, f)) => {
+            if f.contains('.') {
+                return Err("金额格式有误，只能包含一个小数点".to_string());
+            }
+            (i, Some(f))
+        }
+        None => (trimmed, None),
+    };
+
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("请输入有效的非负数字金额（例如 180 或 128.5）".to_string());
+    }
+    let yuan: u64 = int_part
+        .parse()
+        .map_err(|_| "输入金额过大，请重新输入".to_string())?;
+    if yuan > 1_000_000 {
+        return Err("单张票价上限不能超过 1000000 元".to_string());
+    }
+
+    let frac_fen: u64 = match frac_part {
+        None | Some("") => 0,
+        Some(f) => {
+            if f.len() > 2 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("金额最多支持两位小数（如 128.5 或 99.90）".to_string());
+            }
+            let val: u64 = f.parse().map_err(|_| "小数部分格式有误".to_string())?;
+            if f.len() == 1 {
+                val * 10
+            } else {
+                val
+            }
+        }
+    };
+
+    yuan.checked_mul(100)
+        .and_then(|v| v.checked_add(frac_fen))
+        .map(Some)
+        .ok_or_else(|| "输入金额溢出，请重新输入".to_string())
+}
+
 // 抢票请求
 #[derive(Clone, Debug)]
 pub struct GrabTicketRequest {
@@ -84,6 +241,7 @@ pub struct GrabTicketRequest {
     pub is_hot: bool,
     pub local_captcha: LocalCaptcha,
     pub skip_words: Option<Vec<String>>,
+    pub mode2_filter: Mode2Filter,
 }
 
 #[derive(Clone, Debug)]
@@ -456,4 +614,67 @@ static DISCLAIMER_TEXT: Lazy<String> = Lazy::new(|| {
 #[allow(non_snake_case)]
 pub fn TaskManager_debug() -> String {
     DISCLAIMER_TEXT.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_fen_compact, parse_price_yuan_to_fen, Mode2Filter};
+
+    #[test]
+    fn price_yuan_parser_and_compact_formatter_are_exact() {
+        assert_eq!(parse_price_yuan_to_fen(""), Ok(None));
+        assert_eq!(parse_price_yuan_to_fen("   "), Ok(None));
+        assert_eq!(parse_price_yuan_to_fen("0"), Ok(Some(0)));
+        assert_eq!(parse_price_yuan_to_fen("108"), Ok(Some(10800)));
+        assert_eq!(parse_price_yuan_to_fen("¥128.5"), Ok(Some(12850)));
+        assert_eq!(parse_price_yuan_to_fen("￥19.99"), Ok(Some(1999)));
+        assert_eq!(parse_price_yuan_to_fen("１８０．５０"), Ok(Some(18050)));
+        assert!(parse_price_yuan_to_fen("-50").is_err());
+        assert!(parse_price_yuan_to_fen("12.345").is_err());
+        assert!(parse_price_yuan_to_fen("abc").is_err());
+        assert!(parse_price_yuan_to_fen("1.2.3").is_err());
+
+        assert_eq!(format_fen_compact(10800), "108");
+        assert_eq!(format_fen_compact(12850), "128.5");
+        assert_eq!(format_fen_compact(1999), "19.99");
+        assert_eq!(format_fen_compact(5), "0.05");
+    }
+
+    #[test]
+    fn mode2_filter_normalization_matching_and_summary() {
+        let raw = Mode2Filter {
+            target_screen_ids: vec![0, 200001, 200001, 200002],
+            min_price_fen: Some(38000),
+            max_price_fen: Some(10800),
+        };
+        let norm = raw.normalized();
+        assert_eq!(norm.target_screen_ids, vec![200001, 200002]);
+        assert_eq!(norm.min_price_fen, Some(10800));
+        assert_eq!(norm.max_price_fen, Some(38000));
+        assert!(norm.matches_screen(Some(200001)));
+        assert!(!norm.matches_screen(Some(200003)));
+        assert!(!norm.matches_screen(None));
+
+        // 闭区间边界与缺失价格保护
+        assert!(norm.matches_price(Some(10800)));
+        assert!(norm.matches_price(Some(22800)));
+        assert!(norm.matches_price(Some(38000)));
+        assert!(!norm.matches_price(Some(10799)));
+        assert!(!norm.matches_price(Some(38001)));
+        assert!(!norm.matches_price(None));
+        assert_eq!(norm.summary(), "指定 2 个场次 · ¥108 ~ ¥380");
+
+        let exact = Mode2Filter {
+            target_screen_ids: vec![],
+            min_price_fen: Some(18000),
+            max_price_fen: Some(18000),
+        };
+        assert_eq!(exact.summary(), "全部场次 · 仅限 ¥180");
+
+        let empty = Mode2Filter::default();
+        assert!(empty.is_empty());
+        assert!(empty.matches_screen(None));
+        assert!(empty.matches_price(None));
+        assert_eq!(empty.summary(), "全部场次 · 票价不限");
+    }
 }

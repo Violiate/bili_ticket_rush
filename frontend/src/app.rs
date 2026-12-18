@@ -245,6 +245,11 @@ pub struct Myapp {
     pub public_key: String,
     pub skip_words: Option<Vec<String>>,
     pub skip_words_input: String,
+    // 捡漏模式精细化过滤（按 project_id 关联，切换项目自动重置）
+    pub mode2_filter_project_id: String,
+    pub mode2_selected_screen_ids: Vec<usize>,
+    pub mode2_min_price_input: String,
+    pub mode2_max_price_input: String,
 
     // 中文输入法（IME）兼容状态
     pub ime_composing: bool,
@@ -540,6 +545,10 @@ impl Myapp {
             machine_id,
             skip_words: initial_skip_words,
             skip_words_input: String::new(),
+            mode2_filter_project_id: String::new(),
+            mode2_selected_screen_ids: Vec::new(),
+            mode2_min_price_input: String::new(),
+            mode2_max_price_input: String::new(),
             ime_composing: false,
             ime_active_this_frame: false,
             last_focused_widget: None,
@@ -726,6 +735,16 @@ impl Myapp {
         self.selected_buyer_list = None;
         self.selected_buyer_uid = None;
         self.default_buyers_applied_uid = None;
+    }
+
+    /// 切换捡漏目标项目时自动重置场次与票价区间（同一项目重开时保留原配置）
+    pub fn sync_mode2_filter_for_project(&mut self, project_id: &str) {
+        if self.mode2_filter_project_id != project_id {
+            self.mode2_filter_project_id = project_id.to_string();
+            self.mode2_selected_screen_ids.clear();
+            self.mode2_min_price_input.clear();
+            self.mode2_max_price_input.clear();
+        }
     }
 
     pub fn persist_skip_words(&mut self) {
@@ -2294,6 +2313,42 @@ impl eframe::App for Myapp {
                         .unwrap_or(9);
                     if ticket.method == 2 {
                         id_bind = 1;
+                        // 捡漏模式后台并行拉取项目场次与票档信息，用于展示指定场次与快捷票价区间（非阻塞）
+                        if ticket.project_info.is_none()
+                            && !self.project_info_requesting
+                            && self.project_info_error.is_none()
+                        {
+                            let cooldown_ok = self
+                                .project_info_last_request_time
+                                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                .unwrap_or(true);
+                            if cooldown_ok {
+                                if let Some(cm) = ticket.account.cookie_manager.clone() {
+                                    let req = TaskRequest::GetTicketInfoRequest(
+                                        GetTicketInfoRequest {
+                                            task_id: String::new(),
+                                            uid: ticket.uid,
+                                            project_id: ticket.project_id.clone(),
+                                            cookie_manager: cm,
+                                            referer_link: ticket.referer.clone(),
+                                        },
+                                    );
+                                    match self.task_manager.submit_task(req) {
+                                        Ok(task_id) => {
+                                            self.project_info_requesting = true;
+                                            self.project_info_active_task_id = Some(task_id);
+                                            self.project_info_last_request_time =
+                                                Some(Instant::now());
+                                        }
+                                        Err(e) => {
+                                            self.project_info_active_task_id = None;
+                                            self.project_info_error =
+                                                Some(format!("提交项目请求失败: {}", e));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if (id_bind == 1 || id_bind == 2)

@@ -642,6 +642,39 @@ pub(crate) fn should_skip_by_words(text: &str, skip_words_lower: &[String]) -> b
     skip_words_lower.iter().any(|w| lowered.contains(w))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Mode2TicketFilterOutcome {
+    Matched,
+    SkippedByScreen,
+    SkippedByWords,
+    SkippedByPrice,
+}
+
+/// 捡漏模式综合过滤判断（场次白名单 + 跳过关键词 + 票价闭区间）
+pub(crate) fn evaluate_mode2_ticket_filter(
+    filter: &Mode2Filter,
+    skip_words_lower: &[String],
+    screen_id: Option<usize>,
+    screen_name: &str,
+    ticket_screen_name: &str,
+    ticket_desc: &str,
+    ticket_price_fen: Option<usize>,
+) -> Mode2TicketFilterOutcome {
+    if !filter.matches_screen(screen_id) {
+        return Mode2TicketFilterOutcome::SkippedByScreen;
+    }
+    if should_skip_by_words(screen_name, skip_words_lower)
+        || should_skip_by_words(ticket_screen_name, skip_words_lower)
+        || should_skip_by_words(ticket_desc, skip_words_lower)
+    {
+        return Mode2TicketFilterOutcome::SkippedByWords;
+    }
+    if !filter.matches_price(ticket_price_fen) {
+        return Mode2TicketFilterOutcome::SkippedByPrice;
+    }
+    Mode2TicketFilterOutcome::Matched
+}
+
 /// 订单状态核验（`/api/ticket/order/createstatus`）的结构化结果
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OrderVerifyOutcome {
@@ -2174,12 +2207,21 @@ async fn execute_grab_ticket_task(
         2 => {
             log::debug!("捡漏模式");
             let mut local_grab_request = grab_ticket_req.clone();
+            let mode2_filter = grab_ticket_req.mode2_filter.normalized();
             let skip_words_lower: Vec<String> = skip_words
                 .unwrap_or_default()
                 .into_iter()
                 .map(|w| w.trim().to_lowercase())
                 .filter(|w| !w.is_empty())
                 .collect();
+            if !mode2_filter.is_empty() || !skip_words_lower.is_empty() {
+                let kw_note = if skip_words_lower.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 跳过关键词 {} 个", skip_words_lower.len())
+                };
+                log::info!("捡漏模式已启用精细过滤：{}{} ", mode2_filter.summary(), kw_note);
+            }
             let poll_interval =
                 Duration::from_millis(custom_config.grab_interval_ms.clamp(500, 30000));
             let referer_opt = {
@@ -2254,12 +2296,20 @@ async fn execute_grab_ticket_task(
                         set_final_outcome(&final_outcome, TaskStatus::Cancelled, "任务已取消");
                         return;
                     }
+                    let screen_name_raw = screen_data.name.as_deref().unwrap_or("");
+                    if !mode2_filter.matches_screen(screen_data.id) {
+                        log::debug!(
+                            "捡漏跳过未指定场次: {} (id={:?})",
+                            screen_name_raw,
+                            screen_data.id
+                        );
+                        continue 'screen_loop;
+                    }
                     if !screen_data.clickable {
                         continue 'screen_loop;
                     }
 
                     // 场次级关键词过滤
-                    let screen_name_raw = screen_data.name.as_deref().unwrap_or("");
                     if should_skip_by_words(screen_name_raw, &skip_words_lower) {
                         log::info!("跳过包含过滤关键词的场次: {}", screen_name_raw);
                         continue 'screen_loop;
@@ -2287,22 +2337,51 @@ async fn execute_grab_ticket_task(
                             continue 'ticket_loop;
                         }
 
-                        // 票种附带场次名与票种描述关键词过滤
+                        // 票种附带场次名、票种描述关键词及票价区间综合过滤
                         let ticket_screen_name = ticket_data.screen_name.as_deref().unwrap_or("");
-                        if should_skip_by_words(ticket_screen_name, &skip_words_lower) {
-                            log::info!("跳过包含过滤关键词的场次: {}", ticket_screen_name);
-                            continue 'ticket_loop;
-                        }
                         let ticket_desc = ticket_data.desc.as_deref().unwrap_or("未知票种");
-                        if should_skip_by_words(ticket_desc, &skip_words_lower) {
-                            log::info!("跳过包含过滤关键词的票种: {}", ticket_desc);
-                            continue 'ticket_loop;
+                        match evaluate_mode2_ticket_filter(
+                            &mode2_filter,
+                            &skip_words_lower,
+                            screen_data.id,
+                            screen_name_raw,
+                            ticket_screen_name,
+                            ticket_desc,
+                            ticket_data.price,
+                        ) {
+                            Mode2TicketFilterOutcome::Matched => {}
+                            Mode2TicketFilterOutcome::SkippedByScreen => continue 'ticket_loop,
+                            Mode2TicketFilterOutcome::SkippedByWords => {
+                                log::info!(
+                                    "跳过包含过滤关键词的票种: {} {}",
+                                    ticket_screen_name,
+                                    ticket_desc
+                                );
+                                continue 'ticket_loop;
+                            }
+                            Mode2TicketFilterOutcome::SkippedByPrice => {
+                                let price_text = ticket_data
+                                    .price
+                                    .map(|p| format!("¥{}", format_fen_compact(p as u64)))
+                                    .unwrap_or_else(|| "未知票价".to_string());
+                                log::info!(
+                                    "跳过不在票价区间内的票种: {} ({})",
+                                    ticket_desc,
+                                    price_text
+                                );
+                                continue 'ticket_loop;
+                            }
                         }
 
+                        let price_suffix = ticket_data
+                            .price
+                            .map(|p| format!(" (¥{})", format_fen_compact(p as u64)))
+                            .unwrap_or_default();
                         log::info!(
-                            "当前 {} {} 票种可售，开始抢票！",
+                            "当前 {} {}{} 票种可售且命中筛选，开始抢票！",
                             ticket_data.screen_name.as_deref().unwrap_or(screen_name_raw),
-                            ticket_desc
+                            ticket_desc,
+                            price_suffix
                         );
                         let current_ticket_id = ticket_data.id.unwrap_or(0).to_string();
                         local_grab_request.ticket_id = current_ticket_id.clone();
@@ -3581,6 +3660,7 @@ mod tests {
             is_hot: false,
             local_captcha: test_local_captcha(),
             skip_words: None,
+            mode2_filter: Mode2Filter::default(),
         }
     }
 
@@ -4235,5 +4315,76 @@ mod tests {
         assert!(is_transient_prepare_error(502, ""));
         assert!(is_transient_prepare_error(999999, "当前排队人数过多"));
         assert!(!is_transient_prepare_error(100080, "参数错误"));
+    }
+
+    #[test]
+    fn mode2_fine_grained_screen_price_and_keyword_filtering() {
+        let filter = Mode2Filter {
+            target_screen_ids: vec![200001],
+            min_price_fen: Some(10000),
+            max_price_fen: Some(28000),
+        };
+        let skips = vec!["vip".to_string()];
+
+        assert_eq!(
+            evaluate_mode2_ticket_filter(
+                &filter,
+                &skips,
+                Some(200001),
+                "第一天",
+                "第一天",
+                "预售普通票",
+                Some(10800),
+            ),
+            Mode2TicketFilterOutcome::Matched
+        );
+        assert_eq!(
+            evaluate_mode2_ticket_filter(
+                &filter,
+                &skips,
+                Some(200002),
+                "第二天",
+                "第二天",
+                "预售普通票",
+                Some(10800),
+            ),
+            Mode2TicketFilterOutcome::SkippedByScreen
+        );
+        assert_eq!(
+            evaluate_mode2_ticket_filter(
+                &filter,
+                &skips,
+                Some(200001),
+                "第一天",
+                "第一天",
+                "VIP普通票",
+                Some(18000),
+            ),
+            Mode2TicketFilterOutcome::SkippedByWords
+        );
+        assert_eq!(
+            evaluate_mode2_ticket_filter(
+                &filter,
+                &skips,
+                Some(200001),
+                "第一天",
+                "第一天",
+                "豪华套票",
+                Some(38000),
+            ),
+            Mode2TicketFilterOutcome::SkippedByPrice
+        );
+        assert_eq!(
+            evaluate_mode2_ticket_filter(
+                &filter,
+                &skips,
+                Some(200001),
+                "第一天",
+                "第一天",
+                "无标价票种",
+                None,
+            ),
+            Mode2TicketFilterOutcome::SkippedByPrice
+        );
     }
 }
