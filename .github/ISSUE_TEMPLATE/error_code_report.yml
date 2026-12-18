@@ -1,0 +1,102 @@
+name: 🔢 新错误码 / 接口协议变动上报
+description: 上报日志中提示「未知错误码（可提 issue 上报）」或 B 站接口字段解析失败等协议变动
+title: "[ErrorCode]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        当日志中出现 `未知错误码(xxxx)` 或 `数据解析失败` 时，请使用本模板上报，帮助我们及时适配 B 站会员购的新错误码与协议变更。
+
+        > **隐私保护提醒**：贴出日志或响应片段前，请务必删除/打码您的 **Cookie / SESSDATA / UID / 真实订单号 / 手机号 / 姓名 / 身份证号**！
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本号
+      placeholder: 例如：v6.7.1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: api_stage
+    attributes:
+      label: 出现错误的接口阶段
+      options:
+        - 获取项目详情 (project/getV2)
+        - 获取或新增购票人 (buyer/list / buyer/create)
+        - 获取抢票 Token (order/prepare)
+        - 确认订单信息 (order/confirmInfo)
+        - 创建订单 (order/createV2)
+        - 核验订单状态 (order/createstatus)
+        - 获取支付二维码 (order/getPayParam)
+        - 个人订单列表 (order/list)
+        - 登录 / 登出 / 验证码风控
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: error_code
+    attributes:
+      label: 错误码（errno / code / HTTP 状态码）
+      description: 请填写日志中打印的数字错误码，或数据解析报错的关键类型信息。
+      placeholder: 例如：80110343 或 invalid type string "", expected i64
+    validations:
+      required: true
+
+  - type: input
+    id: error_message
+    attributes:
+      label: 接口返回的提示文案（msg / message）
+      description: 若日志中无文案可填「无」。
+      placeholder: 例如：前方拥堵，请重试
+    validations:
+      required: true
+
+  - type: dropdown
+    id: grab_mode
+    attributes:
+      label: 触发时的运行场景
+      options:
+        - 定时抢票模式
+        - 直接抢票模式
+        - 捡漏模式
+        - 非抢票操作（查项目 / 查订单 / 登录 / 购票人等）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: expected_action
+    attributes:
+      label: 预期处理方式（供参考）
+      options:
+        - 属于临时限流 / 拥堵 / 余票波动，应当继续重试
+        - 属于永久性业务限制（不可售 / 已下架 / 限购 / 重复订单等），应当立即停止任务
+        - 属于 Token 失效，应当自动刷新 Token 后重试
+        - 属于响应字段解析不兼容，需要兼容反序列化
+        - 不确定，请开发者判断
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的上下文日志
+      description: 请复制报错前后 5~15 行日志（从「实时日志」或 Log/ 目录获取），务必替换掉 UID、订单号、昵称与 Cookie。
+      placeholder: |
+        [2026-xx-xx 19:00:01.000] INFO: ...
+        [2026-xx-xx 19:00:01.300] ERROR: 下单失败，未知错误码(xxxx)：...
+      render: text
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自检
+      options:
+        - label: 我已搜索已有 Issues，确认该错误码或解析异常尚未被上报
+          required: true
+        - label: 我已彻底脱敏日志中的 Cookie、UID、真实订单号、姓名、手机号与身份证号
+          required: true

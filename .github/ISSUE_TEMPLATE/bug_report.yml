@@ -1,0 +1,118 @@
+name: 🐛 Bug 反馈 / 运行故障
+description: 反馈程序崩溃、界面显示异常、功能逻辑错误或无法正常抢票等问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！为了帮助我们更快定位问题，请尽量如实填写以下信息。
+
+        > **隐私保护提醒**：贴出日志或截图前，请务必删除/打码您的 **Cookie / SESSDATA / bili_jct / UID / 手机号 / 身份证号 / 真实姓名 / 真实订单号** 等个人敏感信息！
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本号
+      description: 可在软件左侧栏底部或压缩包文件名中查看；若自行编译请填写 commit hash。
+      placeholder: 例如：v6.7.1 或 commit 9e2b5bd
+    validations:
+      required: true
+
+  - type: dropdown
+    id: build_source
+    attributes:
+      label: 程序获取方式
+      options:
+        - GitHub Releases 正式版
+        - GitHub Releases Debug 版
+        - 本地源码自行编译
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11
+        - Windows 10
+        - Windows Server
+        - macOS (Apple Silicon / M 系列)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: 问题所属模块
+      options:
+        - 登录 / 账号管理
+        - 项目查询 / 场次与票种选择
+        - 购票人管理 / 默认购票人预设
+        - 定时抢票模式
+        - 直接抢票模式
+        - 捡漏模式
+        - 验证码 / 风控处理
+        - 支付二维码弹窗 / 个人订单中心
+        - 推送通知（Bark / 钉钉 / 企业微信 / SMTP 等）
+        - 界面排版 / 窗口缩放 / 启动闪退
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请清晰说明实际发生了什么异常，以及您期望的正常行为。
+      placeholder: |
+        实际表现：...
+        期望表现：...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请按操作顺序列出触发问题的关键步骤。
+      placeholder: |
+        1. 打开「...」页面
+        2. 输入/点击「...」
+        3. 观察到报错/异常「...」
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的相关日志片段
+      description: 可在软件左下角「实时日志」窗口或本地 Log/ 目录复制出错前后关键日志（务必先移除 Cookie、UID、订单号、手机号与身份证号）。
+      placeholder: 在此粘贴已脱敏的日志内容...
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 截图或补充说明（可选）
+      description: 可直接将已打码脱敏的界面截图拖拽至此，或补充您的验证码模式、代理/网络环境等信息。
+      placeholder: 如界面排版异常、弹窗遮挡，强烈建议附脱敏截图。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自检
+      options:
+        - label: 我已确认使用的是最新版本，并已查阅 [README 常见问题](https://github.com/biliticket/bili_ticket_rush#常见问题)（已排除缺少 VC++ / Mesa3D 等环境问题）
+          required: true
+        - label: 我已搜索过已有 Issues，确认这不是重复提交的问题
+          required: true
+        - label: 我已仔细检查所填日志和截图，确认不包含 Cookie、SESSDATA、UID、真实订单号、手机号、身份证号等个人隐私信息
+          required: true

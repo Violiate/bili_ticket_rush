@@ -1649,6 +1649,31 @@ impl TaskManager for TaskManagerImpl {
                                         ));
                                     });
                                 }
+                                TaskRequest::ResolveShortUrlRequest(req) => {
+                                    tokio::spawn(async move {
+                                        let short_url = req.short_url;
+                                        let (success, project_id, resolved_url, message) =
+                                            match resolve_b23_short_url(&short_url).await {
+                                                Ok((pid, target)) => (
+                                                    true,
+                                                    Some(pid),
+                                                    Some(target),
+                                                    "b23.tv 短链接解析成功".to_string(),
+                                                ),
+                                                Err(e) => (false, None, None, e),
+                                            };
+                                        let _ = result_tx.send(TaskResult::ResolveShortUrlResult(
+                                            ResolveShortUrlResult {
+                                                task_id,
+                                                short_url,
+                                                success,
+                                                project_id,
+                                                resolved_url,
+                                                message,
+                                            },
+                                        ));
+                                    });
+                                }
                                 TaskRequest::QrCodeLoginRequest(_)
                                 | TaskRequest::GrabTicketRequest(_) => {
                                     log::warn!(

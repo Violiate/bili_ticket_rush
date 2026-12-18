@@ -1,0 +1,74 @@
+name: ✨ 功能建议 / 体验优化
+description: 提出新功能构想、交互细节改进、通知渠道扩展或界面优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提出任何有助于提升易用性、稳定性和交互体验的建议！
+
+        > **防黄牛原则说明**：本项目坚持个人学习与辅助定位，**不接受**提高 2 账号上限、批量多开、绕过防滥用限制或商业化/代抢相关功能请求。
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 建议所属模块
+      options:
+        - 抢票流程与重试策略
+        - 场次 / 票种 / 购票人选择体验
+        - 个人订单中心与支付弹窗
+        - 推送通知渠道
+        - 设置与微调参数
+        - 跨平台兼容性 (Windows / macOS / Linux)
+        - 文档 / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点
+      description: 请描述您在实际使用中遇到了什么不便，或希望解决什么问题。
+      placeholder: 例如：在捡漏模式下，只想蹲某一个价位区间的票，目前只能靠关键词逐个排除...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的实现方案
+      description: 您理想中的交互或功能形态是什么样的？
+      placeholder: 例如：希望在捡漏设置里增加最高价/最低价过滤滑块或输入框...
+    validations:
+      required: true
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充说明或参考草图（可选）
+      description: 如有交互草图、脱敏截图或其他参考思路，可粘贴或拖拽图片至此。
+      placeholder: 补充信息...
+    validations:
+      required: false
+
+  - type: dropdown
+    id: pr_willingness
+    attributes:
+      label: 是否愿意协助提交 PR？
+      options:
+        - 暂不考虑，仅提供建议
+        - 愿意在开发者指导下尝试提 PR
+        - 我可以直接提交 PR
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: 提交前自检
+      options:
+        - label: 我已确认该建议符合项目条款，不涉及突破 2 账号防黄牛限制或任何牟利/批量化用途
+          required: true
+        - label: 我已搜索已有 Issues，确认没有重复的功能建议
+          required: true

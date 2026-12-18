@@ -4,7 +4,7 @@ use crate::app::{read_clipboard_text, AccountSwitch, Myapp};
 use crate::windows::confirm_ticket::{draw_inline_status_icon, pill_badge, subtle_action_button};
 use common::taskmanager::TaskManager_debug;
 use common::ticket::BilibiliTicket;
-use common::utils::save_config;
+use common::utils::{extract_b23_short_url, is_valid_project_id, save_config};
 
 struct HomePalette {
     card_fill: egui::Color32,
@@ -99,7 +99,7 @@ pub fn render(app: &mut Myapp, ui: &mut egui::Ui) {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("请输入项目 ID 或粘贴票务链接，按回车或点击开始抢票")
+                    egui::RichText::new("请输入项目 ID，或粘贴票务链接 / b23.tv 短链，按回车或点击开始抢票")
                         .size(14.5)
                         .color(palette.text_secondary),
                 );
@@ -217,85 +217,42 @@ fn ticket_input_area(
         }
     }
 
-    // 粘贴了完整票务链接时，在输入框正下方居中对齐展示高质感识别状态条
+    // 粘贴了完整票务链接或 b23.tv 短链时，在输入框正下方居中对齐展示高质感识别状态条
     let raw_trimmed = app.ticket_id.trim().to_string();
     if !raw_trimmed.is_empty() && !raw_trimmed.bytes().all(|b| b.is_ascii_digit()) {
         ui.add_space(7.0);
         let dark_mode = ui.visuals().dark_mode;
         let mut replace_with_pid: Option<String> = None;
-        centered_block(ui, card_width, |ui, effective_w| {
-            let inner_bar_w = (effective_w - 24.0).max(200.0);
-            match parse_project_id(&raw_trimmed) {
-                Ok(pid) => {
-                    let (bg, border, green_fg, badge_bg) = if dark_mode {
-                        (
-                            egui::Color32::from_rgb(20, 48, 36),
-                            egui::Color32::from_rgb(34, 128, 86),
-                            egui::Color32::from_rgb(74, 222, 128),
-                            egui::Color32::from_rgb(28, 72, 52),
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(236, 253, 245),
-                            egui::Color32::from_rgb(167, 243, 208),
-                            egui::Color32::from_rgb(16, 150, 92),
-                            egui::Color32::from_rgb(209, 250, 229),
-                        )
-                    };
-                    egui::Frame::none()
-                        .fill(bg)
-                        .stroke(egui::Stroke::new(1.0, border))
-                        .rounding(9.0)
-                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
-                        .show(ui, |ui| {
-                            ui.set_width(inner_bar_w);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                draw_inline_status_icon(ui, true, green_fg, egui::Color32::WHITE);
-                                ui.label(
-                                    egui::RichText::new("已从链接识别项目")
-                                        .size(12.5)
-                                        .color(green_fg),
-                                );
-                                pill_badge(
-                                    ui,
-                                    &format!("ID {}", pid),
-                                    badge_bg,
-                                    green_fg,
-                                );
+        let mut trigger_resolve_short_url: Option<String> = None;
 
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if subtle_action_button(
-                                            ui,
-                                            "转为纯 ID",
-                                            badge_bg,
-                                            border,
-                                            green_fg,
-                                        )
-                                        .on_hover_text("将输入框中的长链接精简替换为纯数字项目 ID")
-                                        .clicked()
-                                        {
-                                            replace_with_pid = Some(pid);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                }
-                Err(err) => {
-                    let (bg, border, red_fg) = if dark_mode {
+        if let Some(short_url) = extract_b23_short_url(&raw_trimmed) {
+            let is_resolving = app.short_url_resolving.as_deref() == Some(short_url.as_str());
+            let last_err = app
+                .short_url_last_error
+                .as_ref()
+                .filter(|(u, _)| u == &short_url)
+                .map(|(_, err)| err.clone());
+
+            if !is_resolving && last_err.is_none() {
+                trigger_resolve_short_url = Some(short_url.clone());
+            }
+
+            centered_block(ui, card_width, |ui, effective_w| {
+                let inner_bar_w = (effective_w - 24.0).max(200.0);
+                if let Some(err_msg) = last_err {
+                    let (bg, border, red_fg, btn_bg) = if dark_mode {
                         (
                             egui::Color32::from_rgb(56, 26, 28),
                             egui::Color32::from_rgb(148, 52, 56),
                             egui::Color32::from_rgb(248, 113, 113),
+                            egui::Color32::from_rgb(80, 34, 38),
                         )
                     } else {
                         (
                             egui::Color32::from_rgb(254, 242, 242),
                             egui::Color32::from_rgb(252, 165, 165),
                             egui::Color32::from_rgb(212, 52, 48),
+                            egui::Color32::from_rgb(254, 226, 226),
                         )
                     };
                     egui::Frame::none()
@@ -310,17 +267,174 @@ fn ticket_input_area(
                                 draw_inline_status_icon(ui, false, red_fg, egui::Color32::WHITE);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(err).size(12.2).color(red_fg),
+                                        egui::RichText::new(err_msg).size(12.2).color(red_fg),
                                     )
                                     .wrap(true),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if subtle_action_button(
+                                            ui,
+                                            "重试解析",
+                                            btn_bg,
+                                            border,
+                                            red_fg,
+                                        )
+                                        .clicked()
+                                        {
+                                            trigger_resolve_short_url = Some(short_url.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                } else {
+                    let (bg, border, blue_fg) = if dark_mode {
+                        (
+                            egui::Color32::from_rgb(24, 40, 64),
+                            egui::Color32::from_rgb(56, 112, 196),
+                            egui::Color32::from_rgb(125, 185, 255),
+                        )
+                    } else {
+                        (
+                            egui::Color32::from_rgb(238, 246, 255),
+                            egui::Color32::from_rgb(147, 197, 253),
+                            egui::Color32::from_rgb(29, 102, 212),
+                        )
+                    };
+                    egui::Frame::none()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, border))
+                        .rounding(9.0)
+                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_bar_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 7.0;
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("检测到 b23.tv 短链接，正在自动解析项目 ID...")
+                                        .size(12.3)
+                                        .color(blue_fg),
                                 );
                             });
                         });
                 }
-            }
-        });
+            });
+        } else {
+            centered_block(ui, card_width, |ui, effective_w| {
+                let inner_bar_w = (effective_w - 24.0).max(200.0);
+                match parse_project_id(&raw_trimmed) {
+                    Ok(pid) => {
+                        let (bg, border, green_fg, badge_bg) = if dark_mode {
+                            (
+                                egui::Color32::from_rgb(20, 48, 36),
+                                egui::Color32::from_rgb(34, 128, 86),
+                                egui::Color32::from_rgb(74, 222, 128),
+                                egui::Color32::from_rgb(28, 72, 52),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(236, 253, 245),
+                                egui::Color32::from_rgb(167, 243, 208),
+                                egui::Color32::from_rgb(16, 150, 92),
+                                egui::Color32::from_rgb(209, 250, 229),
+                            )
+                        };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, border))
+                            .rounding(9.0)
+                            .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_bar_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    draw_inline_status_icon(
+                                        ui,
+                                        true,
+                                        green_fg,
+                                        egui::Color32::WHITE,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("已从链接识别项目")
+                                            .size(12.5)
+                                            .color(green_fg),
+                                    );
+                                    pill_badge(
+                                        ui,
+                                        &format!("ID {}", pid),
+                                        badge_bg,
+                                        green_fg,
+                                    );
+
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if subtle_action_button(
+                                                ui,
+                                                "转为纯 ID",
+                                                badge_bg,
+                                                border,
+                                                green_fg,
+                                            )
+                                            .on_hover_text("将输入框中的长链接精简替换为纯数字项目 ID")
+                                            .clicked()
+                                            {
+                                                replace_with_pid = Some(pid);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                    Err(err) => {
+                        let (bg, border, red_fg) = if dark_mode {
+                            (
+                                egui::Color32::from_rgb(56, 26, 28),
+                                egui::Color32::from_rgb(148, 52, 56),
+                                egui::Color32::from_rgb(248, 113, 113),
+                            )
+                        } else {
+                            (
+                                egui::Color32::from_rgb(254, 242, 242),
+                                egui::Color32::from_rgb(252, 165, 165),
+                                egui::Color32::from_rgb(212, 52, 48),
+                            )
+                        };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, border))
+                            .rounding(9.0)
+                            .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                            .show(ui, |ui| {
+                                ui.set_width(inner_bar_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    draw_inline_status_icon(
+                                        ui,
+                                        false,
+                                        red_fg,
+                                        egui::Color32::WHITE,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(err).size(12.2).color(red_fg),
+                                        )
+                                        .wrap(true),
+                                    );
+                                });
+                            });
+                    }
+                }
+            });
+        }
         if let Some(pid) = replace_with_pid {
             app.ticket_id = pid;
+        }
+        if let Some(short_url) = trigger_resolve_short_url {
+            app.request_resolve_short_url(short_url, false);
         }
     }
 
@@ -475,6 +589,12 @@ fn render_recent_projects_bar(
 
 pub(crate) fn trigger_start_grab(app: &mut Myapp) {
     let raw_input = app.ticket_id.clone();
+    if let Some(short_url) = extract_b23_short_url(&raw_input) {
+        app.request_resolve_short_url(short_url, true);
+        app.show_info("正在解析 b23.tv 短链接，解析成功后将自动进入选票...");
+        return;
+    }
+
     let project_id = match parse_project_id(&raw_input) {
         Ok(id) => id,
         Err(err) => {
@@ -483,7 +603,12 @@ pub(crate) fn trigger_start_grab(app: &mut Myapp) {
             return;
         }
     };
-    let referer = build_referer(&raw_input, &project_id);
+    let referer = app
+        .short_url_resolved_referer
+        .as_ref()
+        .filter(|(pid, _)| pid == &project_id)
+        .map(|(_, url)| url.clone())
+        .unwrap_or_else(|| build_referer(&raw_input, &project_id));
 
     if app.account_manager.accounts.is_empty() {
         log::info!("没有可用账号，请先登录账号");
@@ -591,7 +716,7 @@ fn styled_ticket_input(
                     let right_btns_w = if has_text { 154.0 } else { 126.0 };
                     let input_w = (ui.available_width() - right_btns_w).max(120.0);
                     let input = egui::TextEdit::singleline(text)
-                        .hint_text("输入项目 ID 或粘贴票务链接")
+                        .hint_text("输入项目 ID、票务链接或 b23.tv 短链")
                         .desired_width(input_w)
                         .text_color(palette.text_primary)
                         .font(egui::FontId::new(15.5, egui::FontFamily::Proportional))
@@ -1118,14 +1243,28 @@ fn styled_grab_button(ui: &mut egui::Ui, palette: &HomePalette) -> egui::Respons
     })
 }
 
-fn is_valid_project_id(candidate: &str) -> bool {
-    (5..=10).contains(&candidate.len())
-        && candidate.bytes().all(|b| b.is_ascii_digit())
-        && !candidate.starts_with('0')
-        && candidate.parse::<u64>().map(|v| v > 0).unwrap_or(false)
+/// 从整段分享文案中提取第一个 `http(s)://...` 链接（自动剥离尾部空白或中文字符）
+fn extract_embedded_http_url(text: &str) -> Option<&str> {
+    let start = text.find("https://").or_else(|| text.find("http://"))?;
+    let rest = &text[start..];
+    let end = rest
+        .char_indices()
+        .find(|(_, c)| {
+            c.is_whitespace()
+                || !c.is_ascii()
+                || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']')
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(rest.len());
+    let slice = rest[..end].trim();
+    if slice.len() > 8 {
+        Some(slice)
+    } else {
+        None
+    }
 }
 
-/// 解析用户输入的项目 ID 或 B 站票务链接，提取合法的 5~10 位非零项目 ID
+/// 解析用户输入的项目 ID 或 B 站票务链接（含分享文案中的完整链接），提取合法的 5~10 位非零项目 ID
 pub(crate) fn parse_project_id(input: &str) -> Result<String, String> {
     let normalized = crate::app::normalize_fullwidth_ascii(input);
     let trimmed = normalized.trim();
@@ -1141,17 +1280,16 @@ pub(crate) fn parse_project_id(input: &str) -> Result<String, String> {
         return Err("输入的项目 ID 不合法，应为 5~10 位有效数字（不能以 0 开头）".to_string());
     }
 
-    // 拒绝 b23 短链并给出明确提示
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("b23.tv") {
-        return Err(
-            "不支持 b23.tv 短链接，请先在浏览器打开后复制完整票务链接或直接输入项目 ID"
-                .to_string(),
-        );
+    // b23.tv 短链需经后台异步重定向解析，此处给出状态提示
+    if extract_b23_short_url(trimmed).is_some() {
+        return Err("检测到 b23.tv 短链接，需要通过网络重定向解析出项目 ID".to_string());
     }
 
+    let url_candidate = extract_embedded_http_url(trimmed).unwrap_or(trimmed);
+    let lower = url_candidate.to_ascii_lowercase();
+
     // 先剥离 #fragment，再解析 query 参数
-    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let without_fragment = url_candidate.split('#').next().unwrap_or(url_candidate).trim();
 
     if let Some((_, query)) = without_fragment.split_once('?') {
         for pair in query.split('&') {
@@ -1174,23 +1312,25 @@ pub(crate) fn parse_project_id(input: &str) -> Result<String, String> {
         );
     }
 
-    if trimmed.contains("://") || lower.contains("bilibili.com") || trimmed.contains('/') {
+    if let Some(pid) = common::utils::extract_project_id_from_url(url_candidate) {
+        return Ok(pid);
+    }
+
+    if url_candidate.contains("://") || lower.contains("bilibili.com") || url_candidate.contains('/')
+    {
         return Err(
-            "链接缺少项目 ID 参数，请粘贴包含 id=... 的完整票务链接或直接输入项目 ID".to_string(),
+            "链接缺少项目 ID 参数，请粘贴包含 id=... 的完整票务链接、b23.tv 短链或直接输入项目 ID"
+                .to_string(),
         );
     }
 
-    Err("输入格式无效，请输入 5~10 位数字项目 ID 或完整的 B 站票务链接".to_string())
+    Err("输入格式无效，请输入 5~10 位数字项目 ID、完整的 B 站票务链接或 b23.tv 短链".to_string())
 }
 
 fn build_referer(raw_input: &str, project_id: &str) -> String {
     let normalized = crate::app::normalize_fullwidth_ascii(raw_input);
-    let without_fragment = normalized
-        .trim()
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim();
+    let candidate = extract_embedded_http_url(normalized.trim()).unwrap_or(normalized.trim());
+    let without_fragment = candidate.split('#').next().unwrap_or("").trim();
     if (without_fragment.starts_with("https://") || without_fragment.starts_with("http://"))
         && !without_fragment.chars().any(char::is_control)
     {
@@ -1274,6 +1414,17 @@ mod tests {
             parse_project_id("ｈｔｔｐｓ：／／ｓｈｏｗ．ｂｉｌｉｂｉｌｉ．ｃｏｍ／ｄｅｔａｉｌ？ｉｄ＝９８７６５")
                 .unwrap(),
             "98765"
+        );
+        assert_eq!(
+            parse_project_id(
+                "【示例漫展】https://show.bilibili.com/platform/detail.html?id=123456 快来看看"
+            )
+            .unwrap(),
+            "123456"
+        );
+        assert_eq!(
+            common::utils::extract_b23_short_url("【示例漫展】 https://b23.tv/AbCd123").as_deref(),
+            Some("https://b23.tv/AbCd123")
         );
     }
 

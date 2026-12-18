@@ -42,6 +42,7 @@ pub enum TaskRequest {
     AddBuyerRequest(AddBuyerRequest),
     FetchPolicyRequest(FetchPolicyRequest),
     FetchImageRequest(FetchImageRequest),
+    ResolveShortUrlRequest(ResolveShortUrlRequest),
 }
 
 // 任务结果枚举
@@ -62,6 +63,7 @@ pub enum TaskResult {
     AddBuyerResult(AddBuyerResult),
     FetchPolicyResult(FetchPolicyResult),
     FetchImageResult(FetchImageResult),
+    ResolveShortUrlResult(ResolveShortUrlResult),
 }
 
 // 抢票请求
@@ -356,6 +358,22 @@ pub struct FetchImageResult {
     pub url: String,
     pub bytes: Option<Vec<u8>>,
     pub error: Option<String>,
+}
+
+// 异步解析 b23.tv 会员购分享短链接
+#[derive(Clone, Debug)]
+pub struct ResolveShortUrlRequest {
+    pub short_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolveShortUrlResult {
+    pub task_id: String,
+    pub short_url: String,
+    pub success: bool,
+    pub project_id: Option<String>,
+    pub resolved_url: Option<String>,
+    pub message: String,
 }
 
 /// 运行中抢票任务的快照，供 UI 渲染（无 `Instant`，可直接跨线程 clone）

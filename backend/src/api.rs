@@ -1635,6 +1635,139 @@ fn extract_qrcode_poll_code(json: &Value) -> i64 {
         .unwrap_or(-1)
 }
 
+const MAX_B23_REDIRECT_HOPS: usize = 5;
+
+/// 解析 `b23.tv` 会员购分享短链接，安全追踪重定向并提取项目 ID 与目标链接。
+///
+/// 安全约束：
+/// - 仅允许初始访问 `https://b23.tv/...`，且不携带任何用户 Cookie；
+/// - 禁用自动重定向，逐跳校验目标域名必须为 `b23.tv` 或 `*.bilibili.com`（防 SSRF）；
+/// - 一旦在 `Location` 中识别到合法项目 ID 立即返回，无需拉取目标页面正文。
+pub async fn resolve_b23_short_url(short_url: &str) -> Result<(String, String), String> {
+    let canonical = common::utils::extract_b23_short_url(short_url)
+        .ok_or_else(|| "无效的 b23.tv 短链接格式".to_string())?;
+    resolve_b23_short_url_inner(&canonical, false).await
+}
+
+pub(crate) async fn resolve_b23_short_url_inner(
+    initial_url: &str,
+    allow_loopback_for_test: bool,
+) -> Result<(String, String), String> {
+    let mut current_url = reqwest::Url::parse(initial_url)
+        .map_err(|e| format!("短链接格式解析失败: {}", e))?;
+
+    let is_allowed_host = |url: &reqwest::Url| -> bool {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if allow_loopback_for_test && matches!(host, "127.0.0.1" | "localhost") {
+            return true;
+        }
+        common::utils::is_allowed_b23_redirect_host(host)
+    };
+
+    if !is_allowed_host(&current_url) {
+        return Err("仅支持解析 b23.tv 官方短链接".to_string());
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        );
+    if allow_loopback_for_test {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("初始化短链解析客户端失败: {}", e))?;
+
+    for _hop in 0..MAX_B23_REDIRECT_HOPS {
+        let resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("请求 b23.tv 短链接失败（请检查网络）: {}", e))?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc_raw = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "短链接重定向响应缺少 Location 目标地址".to_string())?;
+
+            // 优先直接尝试从 Location 提取（兼容 bilibili:// 深链与标准 https 链接）
+            if let Some(pid) = common::utils::extract_project_id_from_url(loc_raw) {
+                let resolved_referer = if loc_raw.starts_with("https://")
+                    || loc_raw.starts_with("http://")
+                {
+                    loc_raw.split('#').next().unwrap_or(loc_raw).to_string()
+                } else {
+                    format!("https://show.bilibili.com/platform/detail.html?id={}", pid)
+                };
+                return Ok((pid, resolved_referer));
+            }
+
+            let mut next_url = current_url
+                .join(loc_raw)
+                .map_err(|_| "短链接跳转目标地址格式异常".to_string())?;
+
+            if !matches!(next_url.scheme(), "http" | "https") {
+                return Err("该 b23.tv 短链跳转目标不是有效的会员购网页链接".to_string());
+            }
+            if !is_allowed_host(&next_url) {
+                return Err(format!(
+                    "已拦截非 B 站域名的重定向目标（{}），请核对链接来源",
+                    next_url.host_str().unwrap_or("unknown")
+                ));
+            }
+            if !allow_loopback_for_test && next_url.scheme() == "http" {
+                let _ = next_url.set_scheme("https");
+            }
+
+            if let Some(pid) = common::utils::extract_project_id_from_url(next_url.as_str()) {
+                let clean = next_url
+                    .as_str()
+                    .split('#')
+                    .next()
+                    .unwrap_or(next_url.as_str())
+                    .to_string();
+                return Ok((pid, clean));
+            }
+
+            current_url = next_url;
+            continue;
+        }
+
+        if let Some(pid) = common::utils::extract_project_id_from_url(current_url.as_str()) {
+            let clean = current_url
+                .as_str()
+                .split('#')
+                .next()
+                .unwrap_or(current_url.as_str())
+                .to_string();
+            return Ok((pid, clean));
+        }
+
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err("该 b23.tv 短链接不存在或已失效 (HTTP 404)".to_string());
+        }
+        if status.is_success() {
+            return Err(
+                "该 b23.tv 短链跳转目标不是会员购票务项目，未找到有效的项目 ID".to_string(),
+            );
+        }
+        return Err(format!("解析 b23.tv 短链接失败 (HTTP {})", status.as_u16()));
+    }
+
+    Err("b23.tv 短链接重定向次数过多，未找到有效的会员购项目 ID".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2204,5 +2337,76 @@ mod tests {
             "must strip mobile app source cookies, got:\n{}",
             captured_req
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_b23_short_url_handles_redirects_nested_urls_non_ticket_and_ssrf_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let resp = if first_line.starts_with("GET /direct ") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://show.bilibili.com/platform/detail.html?id=123456&from=share\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.starts_with("GET /hop1 ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.starts_with("GET /hop2 ") {
+                    "HTTP/1.1 302 Found\r\nLocation: bilibili://mall/web?url=https%3A%2F%2Fshow.bilibili.com%2Fplatform%2Fdetail.html%3Fid%3D654321\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if first_line.starts_with("GET /ssrf ") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. 单跳直达 show.bilibili.com 票务详情页
+        let (pid1, url1) = resolve_b23_short_url_inner(&format!("http://{}/direct", addr), true)
+            .await
+            .expect("single-hop redirect should resolve project_id");
+        assert_eq!(pid1, "123456");
+        assert_eq!(
+            url1,
+            "https://show.bilibili.com/platform/detail.html?id=123456&from=share"
+        );
+
+        // 2. 多跳 + 嵌套 bilibili:// 深链解析
+        let (pid2, url2) = resolve_b23_short_url_inner(&format!("http://{}/hop1", addr), true)
+            .await
+            .expect("multi-hop nested redirect should resolve project_id");
+        assert_eq!(pid2, "654321");
+        assert_eq!(
+            url2,
+            "https://show.bilibili.com/platform/detail.html?id=654321"
+        );
+
+        // 3. SSRF 非 B 站域名跳转拦截
+        let ssrf_err = resolve_b23_short_url_inner(&format!("http://{}/ssrf", addr), true)
+            .await
+            .expect_err("non-bilibili redirect host must be blocked");
+        assert!(ssrf_err.contains("已拦截非 B 站域名"), "got: {}", ssrf_err);
+
+        // 4. 非票务 200 页面返回明确提示
+        let non_ticket_err =
+            resolve_b23_short_url_inner(&format!("http://{}/video", addr), true)
+                .await
+                .expect_err("non-ticket 200 page should fail cleanly");
+        assert!(
+            non_ticket_err.contains("不是会员购票务项目"),
+            "got: {}",
+            non_ticket_err
+        );
+
+        server.await.unwrap();
     }
 }

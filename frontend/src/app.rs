@@ -26,7 +26,8 @@ use common::show_orderlist::OrderResponse;
 use common::taskmanager::{
     AddAccountRequest, FetchImageRequest, FetchOrderPayQrRequest, FetchPolicyRequest,
     GetAllorderRequest, GetBuyerInfoRequest, GetTicketInfoRequest, QrCodeLoginRequest,
-    SignoutAccountRequest, TaskManager, TaskRequest, TaskResult, TaskStatus,
+    ResolveShortUrlRequest, SignoutAccountRequest, TaskManager, TaskRequest, TaskResult,
+    TaskStatus,
 };
 use common::ticket::{BilibiliTicket, BuyerInfo};
 use common::utility::CustomConfig;
@@ -198,6 +199,11 @@ pub struct Myapp {
     pub status_delay: usize,
     pub grab_mode: u8, // 0: 自动抢票, 1: 直接抢票, 2: 捡漏回流票
     pub selected_account_uid: Option<i64>,
+    pub short_url_resolving: Option<String>,
+    pub short_url_active_task_id: Option<String>,
+    pub short_url_auto_start_after_resolve: bool,
+    pub short_url_last_error: Option<(String, String)>,
+    pub short_url_resolved_referer: Option<(String, String)>,
     pub bilibiliticket_list: Vec<BilibiliTicket>,
     pub show_screen_info: Option<i64>,
     pub selected_screen_index: Option<usize>,
@@ -497,6 +503,11 @@ impl Myapp {
             status_delay: 2,
             grab_mode: initial_grab_mode,
             selected_account_uid: None,
+            short_url_resolving: None,
+            short_url_active_task_id: None,
+            short_url_auto_start_after_resolve: false,
+            short_url_last_error: None,
+            short_url_resolved_referer: None,
             bilibiliticket_list: Vec::new(),
             show_screen_info: None,
             selected_screen_index: None,
@@ -954,6 +965,37 @@ impl Myapp {
     }
 
     /// 从订单列表点击「扫码支付」时异步拉取指定订单的最新支付二维码链接
+    pub fn request_resolve_short_url(&mut self, short_url: String, auto_start: bool) {
+        if self.short_url_resolving.as_deref() == Some(short_url.as_str()) {
+            if auto_start {
+                self.short_url_auto_start_after_resolve = true;
+            }
+            return;
+        }
+        self.short_url_last_error = None;
+        match self
+            .task_manager
+            .submit_task(TaskRequest::ResolveShortUrlRequest(
+                ResolveShortUrlRequest {
+                    short_url: short_url.clone(),
+                },
+            )) {
+            Ok(task_id) => {
+                log::debug!("正在后台解析 b23.tv 短链接: {}", short_url);
+                self.short_url_resolving = Some(short_url);
+                self.short_url_active_task_id = Some(task_id);
+                self.short_url_auto_start_after_resolve = auto_start;
+            }
+            Err(e) => {
+                let err = format!("提交短链解析任务失败: {}", e);
+                self.short_url_last_error = Some((short_url, err.clone()));
+                if auto_start {
+                    self.show_error(err);
+                }
+            }
+        }
+    }
+
     pub fn request_order_pay_qr(&mut self, uid: i64, order: &common::show_orderlist::Order) {
         let oid = order.order_id.trim();
         if oid.is_empty() || oid == "0" {
@@ -1912,6 +1954,50 @@ impl Myapp {
                             .insert(img_res.key, ImageLoadState::Failed);
                     }
                 }
+                TaskResult::ResolveShortUrlResult(res) => {
+                    if self.short_url_active_task_id.as_deref() != Some(res.task_id.as_str()) {
+                        continue;
+                    }
+                    self.short_url_resolving = None;
+                    self.short_url_active_task_id = None;
+                    let auto_start = std::mem::take(&mut self.short_url_auto_start_after_resolve);
+
+                    let still_same_input = common::utils::extract_b23_short_url(&self.ticket_id)
+                        .as_deref()
+                        == Some(res.short_url.as_str());
+
+                    if res.success {
+                        if let Some(pid) = res.project_id {
+                            log::info!("b23.tv 短链接解析成功 -> 项目 ID: {}", pid);
+                            self.short_url_last_error = None;
+                            self.short_url_resolved_referer =
+                                res.resolved_url.map(|u| (pid.clone(), u));
+                            if still_same_input {
+                                self.ticket_id = pid.clone();
+                                if auto_start {
+                                    ui::tabs::home::trigger_start_grab(self);
+                                } else {
+                                    self.show_success(format!(
+                                        "已从 b23.tv 短链接自动识别项目 ID：{}",
+                                        pid
+                                    ));
+                                }
+                            }
+                        } else {
+                            let err = "短链接解析未返回有效项目 ID".to_string();
+                            self.short_url_last_error = Some((res.short_url, err.clone()));
+                            if auto_start && still_same_input {
+                                self.show_error(err);
+                            }
+                        }
+                    } else {
+                        log::warn!("b23.tv 短链接解析失败: {}", res.message);
+                        self.short_url_last_error = Some((res.short_url, res.message.clone()));
+                        if auto_start && still_same_input {
+                            self.show_error(res.message);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2286,6 +2372,7 @@ impl eframe::App for Myapp {
         let has_active_bg = !self.task_manager.list_running_tasks().is_empty()
             || !self.initializing_account_uids.is_empty()
             || !self.signout_pending_uids.is_empty()
+            || self.short_url_resolving.is_some()
             || self.orderlist_requesting
             || self.orderlist_paying_order_id.is_some()
             || self.project_info_requesting

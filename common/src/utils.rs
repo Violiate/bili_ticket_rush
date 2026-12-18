@@ -693,6 +693,132 @@ pub async fn get_now_time(client: &Client) -> i64 {
     }
 }
 
+fn normalize_url_fullwidth_ascii(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// 校验合法的 B 站会员购项目 ID（5~10 位非零纯数字，且不能以 0 开头）
+pub fn is_valid_project_id(candidate: &str) -> bool {
+    (5..=10).contains(&candidate.len())
+        && candidate.bytes().all(|b| b.is_ascii_digit())
+        && !candidate.starts_with('0')
+        && candidate.parse::<u64>().map(|v| v > 0).unwrap_or(false)
+}
+
+/// 严格校验短链重定向允许的域名白名单，防止 SSRF 跳转至非 B 站或内网地址
+pub fn is_allowed_b23_redirect_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "b23.tv" || lower == "bilibili.com" || lower.ends_with(".bilibili.com")
+}
+
+/// 从用户输入或 B 站 App 分享文案中提取规范化的 `https://b23.tv/<slug>` 短链接。
+/// 严格校验域名边界与路径字符，自动剥离无用的追踪查询参数。
+pub fn extract_b23_short_url(input: &str) -> Option<String> {
+    let normalized = normalize_url_fullwidth_ascii(input);
+    let lower = normalized.to_ascii_lowercase();
+    let needle = "b23.tv/";
+
+    let mut search_offset = 0;
+    while let Some(rel_idx) = lower[search_offset..].find(needle) {
+        let start = search_offset + rel_idx;
+        search_offset = start + needle.len();
+
+        // 严格域名边界校验：拒绝 evil-b23.tv / my.b23.tv 等伪造域名
+        if let Some(prev) = normalized[..start].chars().next_back() {
+            if prev.is_ascii_alphanumeric() || matches!(prev, '.' | '-' | '_' | '@') {
+                continue;
+            }
+        }
+
+        let after = &normalized[start + needle.len()..];
+        let raw_path: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
+            .collect();
+        let clean_path = raw_path.trim_matches('/');
+        if clean_path.is_empty()
+            || clean_path.len() > 64
+            || clean_path.contains("..")
+            || !clean_path.chars().any(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+
+        let candidate = format!("https://b23.tv/{}", clean_path);
+        if let Ok(parsed) = reqwest::Url::parse(&candidate) {
+            if parsed.host_str() == Some("b23.tv") {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+/// 从目标跳转 URL（含嵌套 `url=` 参数与 SPA `#/...?id=...` 片段路由）中提取合法项目 ID
+pub fn extract_project_id_from_url(raw_url: &str) -> Option<String> {
+    extract_project_id_from_url_depth(raw_url, 0)
+}
+
+fn extract_project_id_from_url_depth(raw_url: &str, depth: u8) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let normalized = normalize_url_fullwidth_ascii(raw_url);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("https://{}", trimmed)))
+        .ok()?;
+
+    let mut nested_urls = Vec::new();
+    for (k, v) in parsed.query_pairs() {
+        let key = k.trim();
+        let val = v.trim();
+        if key == "id" || key == "project_id" {
+            if is_valid_project_id(val) {
+                return Some(val.to_string());
+            }
+        } else if matches!(key, "url" | "target" | "jump_url")
+            && (val.contains("://") || val.contains("bilibili.com"))
+        {
+            nested_urls.push(val.to_string());
+        }
+    }
+
+    if let Some(frag) = parsed.fragment() {
+        if let Some((_, frag_query)) = frag.split_once('?') {
+            if let Ok(synth) = reqwest::Url::parse(&format!("https://placeholder.local/?{}", frag_query)) {
+                for (k, v) in synth.query_pairs() {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if (key == "id" || key == "project_id") && is_valid_project_id(val) {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for nested in nested_urls {
+        if let Some(pid) = extract_project_id_from_url_depth(&nested, depth + 1) {
+            return Some(pid);
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,5 +1004,78 @@ mod tests {
 
         let _ = fs::remove_file(&buyer_path);
         let _ = fs::remove_file(&buyer_bak);
+    }
+
+    #[test]
+    fn b23_short_url_extraction_and_redirect_host_security() {
+        assert_eq!(
+            extract_b23_short_url("https://b23.tv/AbCd123").as_deref(),
+            Some("https://b23.tv/AbCd123")
+        );
+        assert_eq!(
+            extract_b23_short_url("http://b23.tv/mall-XYZ9?share_source=copy_web").as_deref(),
+            Some("https://b23.tv/mall-XYZ9")
+        );
+        assert_eq!(
+            extract_b23_short_url("b23.tv/XyZ987").as_deref(),
+            Some("https://b23.tv/XyZ987")
+        );
+        assert_eq!(
+            extract_b23_short_url("【示例漫展】 https://b23.tv/AbCd123 快来看看").as_deref(),
+            Some("https://b23.tv/AbCd123")
+        );
+        assert_eq!(
+            extract_b23_short_url("ｈｔｔｐｓ：／／ｂ２３．ｔｖ／ａｂｃ１２３").as_deref(),
+            Some("https://b23.tv/abc123")
+        );
+
+        // 严格防伪造域名边界与空路径校验
+        assert_eq!(extract_b23_short_url("https://evil-b23.tv/AbCd123"), None);
+        assert_eq!(extract_b23_short_url("https://my.b23.tv/AbCd123"), None);
+        assert_eq!(extract_b23_short_url("https://b23.tv/"), None);
+        assert_eq!(extract_b23_short_url("https://show.bilibili.com/platform/detail.html?id=123456"), None);
+
+        // 跳转目标 URL（含嵌套 url= 与 hash 路由）提取项目 ID
+        assert_eq!(
+            extract_project_id_from_url(
+                "https://show.bilibili.com/platform/detail.html?from=pc&id=123456#top"
+            )
+            .as_deref(),
+            Some("123456")
+        );
+        assert_eq!(
+            extract_project_id_from_url(
+                "bilibili://mall/web?url=https%3A%2F%2Fshow.bilibili.com%2Fplatform%2Fdetail.html%3Fid%3D654321"
+            )
+            .as_deref(),
+            Some("654321")
+        );
+        assert_eq!(
+            extract_project_id_from_url(
+                "https://mall.bilibili.com/neul-next/index.html#/ticket/detail?project_id=100300"
+            )
+            .as_deref(),
+            Some("100300")
+        );
+        assert_eq!(
+            extract_project_id_from_url("https://www.bilibili.com/video/BV1xx411c7mD"),
+            None
+        );
+        assert_eq!(
+            extract_project_id_from_url(
+                "https://show.bilibili.com/platform/detail.html?from_id=123456&uid=99999"
+            ),
+            None
+        );
+
+        // SSRF 域名白名单校验
+        assert!(is_allowed_b23_redirect_host("b23.tv"));
+        assert!(is_allowed_b23_redirect_host("show.bilibili.com"));
+        assert!(is_allowed_b23_redirect_host("mall.bilibili.com"));
+        assert!(is_allowed_b23_redirect_host("bilibili.com"));
+        assert!(!is_allowed_b23_redirect_host("evilbilibili.com"));
+        assert!(!is_allowed_b23_redirect_host("bilibili.com.evil.org"));
+        assert!(!is_allowed_b23_redirect_host("127.0.0.1"));
+        assert!(!is_allowed_b23_redirect_host("169.254.169.254"));
     }
 }

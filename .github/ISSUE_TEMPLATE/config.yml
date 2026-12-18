@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 查阅 README 与常见问题（必看）
+    url: https://github.com/biliticket/bili_ticket_rush#常见问题
+    about: 缺少 MSVCP140.dll、无显卡闪退（Mesa3D）、429 限速、日志位置等常见问题均已有现成解答。
+  - name: 📦 下载最新正式版（GitHub Releases）
+    url: https://github.com/biliticket/bili_ticket_rush/releases
+    about: 反馈问题前请先确认已在最新 Release 版本复现。
