@@ -98,10 +98,19 @@ fn murmur_x64_128(key: &str, seed: u32) -> (u64, u64) {
     (h1, h2)
 }
 
-pub fn get_fe_sign(user_agent: &str, canvas_fp: &str, webgl_fp: &str) -> String {
-    let input = format!("{}~{}~{}~{}", canvas_fp, webgl_fp, SCREEN_INFO, user_agent);
+pub fn get_fe_sign_with_screen(
+    user_agent: &str,
+    screen_info: &str,
+    canvas_fp: &str,
+    webgl_fp: &str,
+) -> String {
+    let input = format!("{}~{}~{}~{}", canvas_fp, webgl_fp, screen_info, user_agent);
     let (h1, h2) = murmur_x64_128(&input, 31);
     format!("{:016x}{:016x}", h1, h2)
+}
+
+pub fn get_fe_sign(user_agent: &str, canvas_fp: &str, webgl_fp: &str) -> String {
+    get_fe_sign_with_screen(user_agent, SCREEN_INFO, canvas_fp, webgl_fp)
 }
 
 pub fn random_hex_32() -> String {

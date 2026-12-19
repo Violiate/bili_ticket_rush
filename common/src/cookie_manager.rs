@@ -3,10 +3,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rand::seq::SliceRandom;
-
 use crate::web_ck_obfuscated::{
     gen_01x88, gen_buvid3and4, gen_ckbili_ticket, gen_fp, gen_uuid_infoc,
+};
+use crate::webview_profile::{
+    get_recent_bili_app_versions, is_bili_android_webview_ua, WebViewDeviceProfile,
+    BILI_APP_PACKAGE_NAME,
 };
 
 fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,6 +97,7 @@ pub struct CookieManager {
     pub create_type: usize,
     app_data: Option<AppData>,
     pub web_data: Option<WebData>,
+    webview_profile: Option<WebViewDeviceProfile>,
     pub cookies: CookiesData,
     ua: Arc<RwLock<String>>,
 }
@@ -105,10 +108,31 @@ impl fmt::Debug for CookieManager {
             .field("create_type", &self.create_type)
             .field("app_data", &self.app_data)
             .field("web_data", &self.web_data)
+            .field(
+                "webview_model",
+                &self.webview_profile.as_ref().map(|p| p.model),
+            )
             .field("ua", &self.get_ua())
             .field("cookies", &self.cookies)
             .finish()
     }
+}
+
+fn is_show_bilibili_host(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("show.bilibili.com")))
+        .unwrap_or(false)
+}
+
+fn find_header_ignore_ascii_case<'a>(
+    headers: &'a HashMap<&str, &str>,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
 }
 
 pub(crate) fn should_send_bilibili_cookies(url: &str) -> bool {
@@ -233,45 +257,41 @@ impl CookieManager {
 
         match create_type {
             0 => {
-                // 浏览器 UA 列表
-                let browser_version_list = [
-                    // chrome
-                    "Chrome/126.0.6478.55",
-                    "Chrome/127.0.6520.0",
-                    "Chrome/125.0.6422.61",
-                    "Chrome/124.0.6367.60",
-                    "Chrome/135.0.0.0",
-                    // edge
-                    "Chrome/126.0.6478.55 Edg/126.0.2578.55",
-                    "Chrome/127.0.6520.0 Edg/127.0.2610.0",
-                    "Chrome/125.0.6422.61 Edg/125.0.2535.51",
-                    "Chrome/124.0.6367.60 Edg/124.0.2478.67",
-                    "Chrome/135.0.0.0 Edg/135.0.0.0",
-                ];
-                let os_version_list = ["(Windows NT 10.0; Win64; x64)"];
+                let account_seed = {
+                    let cookies_map = lock_or_recover(&cookies.cookies_map);
+                    cookies_map
+                        .get("DedeUserID")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "default".to_string())
+                };
+                let machine_salt = crate::machine_id::get_machine_id_ob();
+                let versions = get_recent_bili_app_versions().await;
+                let profile =
+                    WebViewDeviceProfile::for_account(&account_seed, &machine_salt, &versions);
 
-                let browser_version = browser_version_list
-                    .choose(&mut rand::thread_rng())
-                    .map(|&s| s.to_string())
-                    .unwrap_or_else(|| "Chrome/135.0.0.0".to_string());
-                let os_version = os_version_list
-                    .choose(&mut rand::thread_rng())
-                    .map(|&s| s.to_string())
-                    .unwrap_or_else(|| "(Windows NT 10.0; Win64; x64)".to_string());
+                let browser_version = format!("Chrome/{}", profile.chrome_version);
+                let os_version =
+                    format!("Android {}; {}", profile.android_version, profile.model);
 
-                let default_ua = format!(
-                    "Mozilla/5.0 {} AppleWebKit/537.36 (KHTML, like Gecko) {} Safari/537.36",
-                    os_version, browser_version
-                );
                 let ua = match user_agent
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && reqwest::header::HeaderValue::from_str(s).is_ok())
                 {
-                    Some(ua) => ua.to_string(),
-                    None => default_ua,
+                    Some(custom_ua) => custom_ua.to_string(),
+                    None => profile.user_agent.clone(),
                 };
 
-                log::debug!("初始化 CookieManager，UA: {}", ua);
+                log::debug!(
+                    "初始化账号({}) WebView 设备画像: {} ({}), BiliApp {} ({}), 视口 {}, UA: {}",
+                    account_seed,
+                    profile.marketing_name,
+                    profile.model,
+                    profile.app_version,
+                    profile.app_build,
+                    profile.screen_info,
+                    ua
+                );
 
                 let client = build_http_client(Some(&ua), false);
                 // createV2 专用客户端：使用系统原生 TLS（Windows SChannel），保留超时与 CookieStore
@@ -453,18 +473,9 @@ impl CookieManager {
                 cookies.insert("msource".to_string(), msource.clone());
                 cookies.insert("deviceFingerprint".to_string(), device_fp);
 
-                let canvas_fp = crate::fe_sign::random_hex_32();
-                let webgl_fp = crate::fe_sign::random_hex_32();
-                let fe_sign = crate::fe_sign::get_fe_sign(
-                    crate::fe_sign::WEBVIEW_UA,
-                    &canvas_fp,
-                    &webgl_fp,
-                );
+                let fe_sign = profile.compute_fe_sign_for_ua(&ua);
                 cookies.insert("feSign".to_string(), fe_sign);
-                cookies.insert(
-                    "screenInfo".to_string(),
-                    crate::fe_sign::SCREEN_INFO.to_string(),
-                );
+                cookies.insert("screenInfo".to_string(), profile.screen_info.clone());
                 cookies.insert("kfcFrom".to_string(), "mall_home_searchhis".to_string());
                 cookies.insert("from".to_string(), "mall_search_discovery".to_string());
                 cookies.insert("kfcSource".to_string(), "bilibiliapp".to_string());
@@ -490,6 +501,7 @@ impl CookieManager {
                     create_type,
                     app_data: None,
                     web_data: Some(web_data),
+                    webview_profile: Some(profile),
                     cookies,
                     ua: Arc::new(RwLock::new(ua)),
                 }
@@ -508,6 +520,7 @@ impl CookieManager {
                     create_type: 0,
                     app_data: None,
                     web_data: None,
+                    webview_profile: None,
                     cookies,
                     ua: Arc::new(RwLock::new(init_ua)),
                 }
@@ -540,9 +553,22 @@ impl CookieManager {
             create_type: 0,
             app_data: None,
             web_data: None,
+            webview_profile: None,
             cookies,
             ua: Arc::new(RwLock::new(String::new())),
         }
+    }
+
+    /// 获取当前账号绑定的 Android WebView 设备画像
+    pub fn webview_profile(&self) -> Option<&WebViewDeviceProfile> {
+        self.webview_profile.as_ref()
+    }
+
+    /// 获取用于点击坐标生成的 CSS 逻辑视口尺寸 `(viewport_width, inner_height)`
+    pub fn viewport_size(&self) -> Option<(u32, u32)> {
+        self.webview_profile
+            .as_ref()
+            .map(|p| (p.viewport_width, p.inner_height))
     }
 
     // 更新单个字段
@@ -595,7 +621,7 @@ impl CookieManager {
         cookies.get(key).cloned()
     }
 
-    /// 动态更新 User-Agent（自动忽略空值或非法 HTTP 请求头字符），立即对后续所有请求生效。
+    /// 动态更新 User-Agent（自动忽略空值或非法 HTTP 请求头字符），并同步刷新 `feSign` 以保持签名自洽。
     pub fn set_ua(&self, ua: &str) {
         let trimmed = ua.trim();
         if trimmed.is_empty() {
@@ -605,8 +631,26 @@ impl CookieManager {
             log::warn!("忽略无效的 User-Agent 请求头值");
             return;
         }
-        let mut guard = self.ua.write().unwrap_or_else(|e| e.into_inner());
-        *guard = trimmed.to_string();
+        {
+            let mut guard = self.ua.write().unwrap_or_else(|e| e.into_inner());
+            *guard = trimmed.to_string();
+        }
+        if let Some(profile) = &self.webview_profile {
+            let synced_fe_sign = profile.compute_fe_sign_for_ua(trimmed);
+            self.update_cookie("feSign", &synced_fe_sign);
+        }
+    }
+
+    /// 关闭自定义 UA 时恢复为账号自身绑定的 Android WebView 画像 UA，并同步恢复对应的 `feSign`。
+    pub fn reset_to_profile_ua(&self) {
+        if let Some(profile) = &self.webview_profile {
+            {
+                let mut guard = self.ua.write().unwrap_or_else(|e| e.into_inner());
+                *guard = profile.user_agent.clone();
+            }
+            let synced_fe_sign = profile.compute_fe_sign_for_ua(&profile.user_agent);
+            self.update_cookie("feSign", &synced_fe_sign);
+        }
     }
 
     /// 读取当前动态 User-Agent（自动兼容 poisoned RwLock）。
@@ -685,24 +729,48 @@ impl CookieManager {
         }
 
         // 3. 注入动态 User-Agent（当自定义头未指定 User-Agent 时）
-        if !has_header_ignore_ascii_case(custom_headers, "user-agent") {
-            let current_ua = self.get_ua();
-            if !current_ua.is_empty() {
-                builder = builder.header(reqwest::header::USER_AGENT, current_ua);
-            }
+        let current_ua = self.get_ua();
+        let effective_req_ua = find_header_ignore_ascii_case(custom_headers, "user-agent")
+            .unwrap_or(current_ua.as_str());
+        if !has_header_ignore_ascii_case(custom_headers, "user-agent") && !current_ua.is_empty() {
+            builder = builder.header(reqwest::header::USER_AGENT, current_ua.as_str());
         }
 
         // 4. 根据创建类型添加其他默认头（不区分大小写检查是否已被自定义头覆盖）
         match self.create_type {
             0 => {
-                if self.web_data.is_some() && is_bili_https {
-                    if !has_header_ignore_ascii_case(custom_headers, "referer") {
-                        builder =
-                            builder.header(reqwest::header::REFERER, "https://show.bilibili.com/");
+                if is_bili_https {
+                    if self.web_data.is_some() {
+                        if !has_header_ignore_ascii_case(custom_headers, "referer") {
+                            builder = builder
+                                .header(reqwest::header::REFERER, "https://show.bilibili.com/");
+                        }
+                        if !has_header_ignore_ascii_case(custom_headers, "origin") {
+                            builder = builder
+                                .header(reqwest::header::ORIGIN, "https://show.bilibili.com");
+                        }
                     }
-                    if !has_header_ignore_ascii_case(custom_headers, "origin") {
-                        builder =
-                            builder.header(reqwest::header::ORIGIN, "https://show.bilibili.com");
+
+                    // 当本次请求实际发出的 UA 属于 B站 Android App 内嵌 WebView 时，
+                    // 自动补齐 Android System WebView 标志头；若某次请求（如 getPayParam）显式切回桌面 PC UA 则不注入。
+                    if is_bili_android_webview_ua(effective_req_ua) {
+                        if !has_header_ignore_ascii_case(custom_headers, "x-requested-with") {
+                            builder = builder.header("X-Requested-With", BILI_APP_PACKAGE_NAME);
+                        }
+                        if !has_header_ignore_ascii_case(custom_headers, "sec-fetch-mode") {
+                            builder = builder.header("Sec-Fetch-Mode", "cors");
+                        }
+                        if !has_header_ignore_ascii_case(custom_headers, "sec-fetch-dest") {
+                            builder = builder.header("Sec-Fetch-Dest", "empty");
+                        }
+                        if !has_header_ignore_ascii_case(custom_headers, "sec-fetch-site") {
+                            let fetch_site = if is_show_bilibili_host(url) {
+                                "same-origin"
+                            } else {
+                                "same-site"
+                            };
+                            builder = builder.header("Sec-Fetch-Site", fetch_site);
+                        }
                     }
                 }
                 builder
@@ -919,5 +987,84 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("OverrideUA/3.0")
         );
+    }
+
+    #[tokio::test]
+    async fn webview_ua_injects_app_webview_headers_and_desktop_override_skips_them() {
+        let mut cm = CookieManager::from_client(
+            Arc::new(reqwest::Client::new()),
+            "SESSDATA=test_sess; DedeUserID=123456",
+        );
+        let versions = crate::webview_profile::fallback_bili_app_versions();
+        let prof = WebViewDeviceProfile::for_account("123456", "unit_test_machine", &versions);
+        cm.webview_profile = Some(prof.clone());
+        cm.reset_to_profile_ua();
+
+        // 1. 默认 Android BiliApp WebView UA 请求 show.bilibili.com：带 X-Requested-With 与 same-origin
+        let show_req = cm
+            .get("https://show.bilibili.com/api/ticket/project/getV2")
+            .await
+            .build()
+            .expect("build show webview req");
+        assert_eq!(
+            show_req
+                .headers()
+                .get("X-Requested-With")
+                .and_then(|v| v.to_str().ok()),
+            Some("tv.danmaku.bili")
+        );
+        assert_eq!(
+            show_req
+                .headers()
+                .get("Sec-Fetch-Site")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-origin")
+        );
+        assert_eq!(
+            show_req
+                .headers()
+                .get("Sec-Fetch-Mode")
+                .and_then(|v| v.to_str().ok()),
+            Some("cors")
+        );
+
+        // 2. 请求 api.bilibili.com：Sec-Fetch-Site 自动切换为 same-site
+        let api_req = cm
+            .get("https://api.bilibili.com/x/click-interface/click/now")
+            .await
+            .build()
+            .expect("build api webview req");
+        assert_eq!(
+            api_req
+                .headers()
+                .get("Sec-Fetch-Site")
+                .and_then(|v| v.to_str().ok()),
+            Some("same-site")
+        );
+
+        // 3. 单次请求显式覆盖为桌面 PC UA（如 getPayParam）时，绝不注入 X-Requested-With
+        let pc_headers = HashMap::from([(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        )]);
+        let pay_req = cm
+            .get_with_headers(
+                "https://show.bilibili.com/api/ticket/order/getPayParam",
+                pc_headers,
+            )
+            .await
+            .build()
+            .expect("build pc override req");
+        assert!(pay_req.headers().get("X-Requested-With").is_none());
+
+        // 4. 动态修改自定义 UA 时 feSign 同步重算，恢复默认画像时还原
+        let initial_fe_sign = cm.get_cookie("feSign").expect("initial feSign");
+        cm.set_ua("CustomMobileUA/1.0");
+        let custom_fe_sign = cm.get_cookie("feSign").expect("custom feSign");
+        assert_ne!(initial_fe_sign, custom_fe_sign);
+
+        cm.reset_to_profile_ua();
+        assert_eq!(cm.get_ua(), prof.user_agent);
+        assert_eq!(cm.get_cookie("feSign").as_deref(), Some(initial_fe_sign.as_str()));
     }
 }

@@ -13,7 +13,6 @@ use common::push::PushConfig;
 use common::record_log::TASK_LABEL;
 use common::taskmanager::*;
 use common::ticket::*;
-use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -879,20 +878,15 @@ async fn cancellable_sleep(
 }
 
 fn build_ctoken_generator(
-    sale_begin: Option<i64>,
-    ua: Option<String>,
+    _sale_begin: Option<i64>,
+    cookie_manager: &CookieManager,
+    project_id: &str,
 ) -> Arc<Mutex<CTokenGenerator>> {
-    let mut rng = StdRng::from_entropy();
-    let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let ticket_collection_t = sale_begin.unwrap_or(now_sec);
-    Arc::new(Mutex::new(CTokenGenerator::new(
-        ticket_collection_t,
-        0,
-        rng.gen_range(2000..10000),
-        ua,
+    let active_ua = Some(cookie_manager.get_ua()).filter(|s| !s.is_empty());
+    Arc::new(Mutex::new(CTokenGenerator::with_webview_profile(
+        active_ua,
+        cookie_manager.webview_profile(),
+        Some(project_id),
     )))
 }
 
@@ -2137,10 +2131,7 @@ async fn execute_grab_ticket_task(
 
             log::info!("开始抢票！");
             // 倒计时结束后立即构造 CTokenGenerator，确保 when_gen 贴近开抢时刻
-            let cpdd = build_ctoken_generator(
-                sale_begin_opt,
-                Some(cookie_manager.get_ua()).filter(|s| !s.is_empty()),
-            );
+            let cpdd = build_ctoken_generator(sale_begin_opt, &cookie_manager, &project_id);
 
             run_direct_grab_loop(
                 "定时抢票模式",
@@ -2172,10 +2163,7 @@ async fn execute_grab_ticket_task(
         1 => {
             log::debug!("直接抢票模式");
             let sale_begin_opt = project_info.as_ref().and_then(|p| p.sale_begin);
-            let cpdd = build_ctoken_generator(
-                sale_begin_opt,
-                Some(cookie_manager.get_ua()).filter(|s| !s.is_empty()),
-            );
+            let cpdd = build_ctoken_generator(sale_begin_opt, &cookie_manager, &project_id);
 
             run_direct_grab_loop(
                 "直接抢票模式",
@@ -2389,7 +2377,8 @@ async fn execute_grab_ticket_task(
 
                         let cpdd = build_ctoken_generator(
                             project_data.data.sale_begin,
-                            Some(cookie_manager.get_ua()).filter(|s| !s.is_empty()),
+                            &cookie_manager,
+                            &project_id,
                         );
 
                         let mut ticket_token_attempts: usize = 0;

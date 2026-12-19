@@ -7,6 +7,7 @@ use common::cookie_manager::CookieManager;
 use common::gen_cp::CTokenGenerator;
 use common::login::QrCodeLoginStatus;
 use common::ticket::*;
+use common::webview_profile::{build_confirm_order_webview_url, build_project_detail_webview_url};
 use rand::{thread_rng, Rng};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -554,13 +555,14 @@ pub async fn get_project_with_options(
     allow_cache_fallback: bool,
 ) -> Result<InfoResponse, String> {
     let base_url = "https://show.bilibili.com/api/ticket/project/getV2";
-    let req = match referer_link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(referer) => {
-            let headers: HashMap<&str, &str> = HashMap::from([("Referer", referer)]);
-            cookie_manager.get_with_headers(base_url, headers).await
-        }
-        None => cookie_manager.get(base_url).await,
-    };
+    let default_detail_referer = build_project_detail_webview_url(project_id);
+    let effective_referer = referer_link
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_detail_referer.as_str());
+    let headers: HashMap<&str, &str> = HashMap::from([("Referer", effective_referer)]);
+    let req = cookie_manager.get_with_headers(base_url, headers).await;
 
     let response = req
         .query(&[("id", project_id), ("project_id", project_id)])
@@ -1086,13 +1088,17 @@ pub async fn get_ticket_token(
 
     log::debug!("获取票token参数：{:?}", params);
     let base_url = "https://show.bilibili.com/api/ticket/order/prepare";
+    let detail_referer = build_project_detail_webview_url(project_id);
+    let prepare_headers = HashMap::from([("Referer", detail_referer.as_str())]);
     // 热门项目 prepare 走 HTTP/2（与 createV2 同一个 h2 客户端）
     let req = if is_hot {
         cookie_manager
-            .post_with_headers_h2(base_url, HashMap::new())
+            .post_with_headers_h2(base_url, prepare_headers)
             .await
     } else {
-        cookie_manager.post(base_url).await
+        cookie_manager
+            .post_with_headers(base_url, prepare_headers)
+            .await
     };
 
     let resp = req
@@ -1152,8 +1158,10 @@ pub async fn confirm_ticket_order(
     project_id: &str,
     token: &str,
 ) -> Result<ConfirmTicketResult, ConfirmOrderFailure> {
+    let confirm_referer = build_confirm_order_webview_url(project_id);
+    let headers = HashMap::from([("Referer", confirm_referer.as_str())]);
     let response = cookie_manager
-        .get("https://show.bilibili.com/api/ticket/order/confirmInfo")
+        .get_with_headers("https://show.bilibili.com/api/ticket/order/confirmInfo", headers)
         .await
         .query(&[
             ("token", token),
@@ -1327,10 +1335,15 @@ pub async fn create_order(
         cookie_manager.get_cookie("DedeUserID").unwrap_or_default(),
         cookie_manager.get_cookie("buvid3").unwrap_or_default(),
     );
+    let confirm_referer = build_confirm_order_webview_url(project_id);
     let mut input_risk_header = HashMap::new();
     input_risk_header.insert("X-Risk-Header", risk_header.as_str());
+    input_risk_header.insert("Referer", confirm_referer.as_str());
 
-    let (width, height) = screen_size.unwrap_or((1080, 2400));
+    // 优先使用账号 WebView 画像的 CSS 逻辑视口尺寸（与 screenInfo 及 CToken 的 innerWidth/innerHeight 完全同源）
+    let (width, height) = screen_size
+        .or_else(|| cookie_manager.viewport_size())
+        .unwrap_or((393, 805));
     let click_position = random_click_position(position_type, fast_mode, Some(width), Some(height));
 
     let timestamp = SystemTime::now()
@@ -1461,8 +1474,13 @@ pub async fn check_fake_ticket(
         query_params.push(("orderId", trimmed_order_id));
     }
 
+    let confirm_referer = build_confirm_order_webview_url(project_id);
+    let headers = HashMap::from([("Referer", confirm_referer.as_str())]);
     let response = cookie_manager
-        .get("https://show.bilibili.com/api/ticket/order/createstatus")
+        .get_with_headers(
+            "https://show.bilibili.com/api/ticket/order/createstatus",
+            headers,
+        )
         .await
         .query(&query_params)
         .send()
@@ -1567,36 +1585,44 @@ fn random_click_position_with_now(
 ) -> Value {
     let mut rng = thread_rng();
 
-    let mobile_width = screen_width.unwrap_or(1080);
-    let mobile_height = screen_height.unwrap_or(2400);
+    let mobile_width = screen_width.unwrap_or(393);
+    let mobile_height = screen_height.unwrap_or(805);
 
     let (base_x, base_y, offset_range) = match position_type {
         ClickPositionType::PcConfirm => (1131, 636, 10),
         ClickPositionType::MobileConfirm => {
-            let x_ratio = rng.gen_range(0.55..0.9);
-            let y_ratio = rng.gen_range(0.9..0.95);
+            let x_ratio = rng.gen_range(0.58..0.88);
+            let y_ratio = rng.gen_range(0.90..0.95);
 
             let x = (mobile_width as f32 * x_ratio) as i32;
             let y = (mobile_height as f32 * y_ratio) as i32;
 
-            (x, y, (mobile_width as i32 / 4).clamp(1, 20))
+            (x, y, (mobile_width as i32 / 32).clamp(1, 14))
         }
         ClickPositionType::RetryButton => {
-            let x_ratio = rng.gen_range(0.33..0.67);
-            let y_ratio = rng.gen_range(0.6..0.7);
+            let x_ratio = rng.gen_range(0.35..0.65);
+            let y_ratio = rng.gen_range(0.58..0.68);
 
             let x = (mobile_width as f32 * x_ratio) as i32;
             let y = (mobile_height as f32 * y_ratio) as i32;
 
-            (x, y, (mobile_width as i32 / 4).clamp(1, 30))
+            (x, y, (mobile_width as i32 / 24).clamp(1, 18))
         }
     };
 
     let offset_x = rng.gen_range(-offset_range..=offset_range);
     let offset_y = rng.gen_range(-offset_range..=offset_range);
 
-    let final_x = base_x + offset_x;
-    let final_y = base_y + offset_y;
+    let mut final_x = base_x + offset_x;
+    let mut final_y = base_y + offset_y;
+    if !matches!(position_type, ClickPositionType::PcConfirm) {
+        if mobile_width > 4 {
+            final_x = final_x.clamp(1, mobile_width as i32 - 2);
+        }
+        if mobile_height > 4 {
+            final_y = final_y.clamp(1, mobile_height as i32 - 2);
+        }
+    }
 
     let random_delay: u64 = if fast_mode {
         rng.gen_range(800..4600)
@@ -2287,7 +2313,7 @@ mod tests {
             raw_req
         });
 
-        let mobile_ua = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
+        let mobile_ua = "Mozilla/5.0 (Linux; Android 15; 24129PN74C Build/AQ3A.240829.003; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/136.0.7103.125 Mobile Safari/537.36 BiliApp/9240300 mobi_app/android";
         let client = reqwest::Client::builder()
             .user_agent(mobile_ua)
             .no_proxy()
@@ -2318,8 +2344,13 @@ mod tests {
             captured_req
         );
         assert!(
-            !captured_lower.contains("android") && !captured_lower.contains("nexus 5"),
-            "must NOT send Android/Mobile UA to getPayParam, got:\n{}",
+            !captured_lower.contains("android") && !captured_lower.contains("biliapp"),
+            "must NOT send Android/BiliApp UA to getPayParam, got:\n{}",
+            captured_req
+        );
+        assert!(
+            !captured_lower.contains("x-requested-with"),
+            "must NOT send Android WebView X-Requested-With header on PC getPayParam, got:\n{}",
             captured_req
         );
         assert!(

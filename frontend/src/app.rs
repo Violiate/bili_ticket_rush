@@ -343,11 +343,10 @@ impl Myapp {
             };
         custom_config.clamp_tuning_bounds();
 
-        let random_value = generate_random_string(8);
-        let base_default_ua = format!(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0 {}",
-            random_value
-        );
+        // 默认使用本机派生的国行安卓 BiliApp WebView 画像（不附带任何非标准随机尾巴）；
+        // 具体每个已登录账号在初始化 CookieManager 时还会按其 UID 绑定各自专属的机型与屏幕画像。
+        let base_default_ua =
+            common::webview_profile::WebViewDeviceProfile::default_for_current_machine().user_agent;
         let default_ua = if custom_config.open_custom_ua && !custom_config.custom_ua.trim().is_empty()
         {
             custom_config.custom_ua.trim().to_string()
@@ -688,27 +687,59 @@ impl Myapp {
         }
     }
 
-    pub fn effective_ua(&self) -> String {
+    pub fn custom_ua_override(&self) -> Option<String> {
         if self.custom_config.open_custom_ua && !self.custom_config.custom_ua.trim().is_empty() {
-            self.custom_config.custom_ua.trim().to_string()
+            Some(self.custom_config.custom_ua.trim().to_string())
         } else {
-            self.base_default_ua.clone()
+            None
         }
     }
 
+    pub fn effective_ua(&self) -> String {
+        self.custom_ua_override()
+            .unwrap_or_else(|| self.base_default_ua.clone())
+    }
+
     pub fn apply_ua_settings(&mut self) {
-        let new_ua = self.effective_ua();
-        if new_ua != self.default_ua {
+        let custom_opt = self.custom_ua_override();
+        let new_ua = custom_opt
+            .clone()
+            .unwrap_or_else(|| self.base_default_ua.clone());
+        let global_changed = new_ua != self.default_ua;
+        if global_changed {
             self.default_ua = new_ua.clone();
-            self.client = create_client(new_ua.clone());
-            for account in &self.account_manager.accounts {
-                if let Some(cm) = &account.cookie_manager {
-                    cm.set_ua(&new_ua);
+            self.client = create_client(new_ua);
+        }
+
+        // 开启自定义 UA 时统一同步到各账号客户端（并自动重算匹配的 feSign）；
+        // 关闭自定义 UA 时恢复各账号自身绑定的独立国行安卓 WebView 画像 UA，避免多账号共用同一串。
+        match custom_opt.as_deref() {
+            Some(custom_ua) => {
+                for account in &self.account_manager.accounts {
+                    if let Some(cm) = &account.cookie_manager {
+                        if cm.get_ua() != custom_ua {
+                            cm.set_ua(custom_ua);
+                        }
+                    }
+                }
+                for ticket in &self.bilibiliticket_list {
+                    if let Some(cm) = &ticket.account.cookie_manager {
+                        if cm.get_ua() != custom_ua {
+                            cm.set_ua(custom_ua);
+                        }
+                    }
                 }
             }
-            for ticket in &self.bilibiliticket_list {
-                if let Some(cm) = &ticket.account.cookie_manager {
-                    cm.set_ua(&new_ua);
+            None => {
+                for account in &self.account_manager.accounts {
+                    if let Some(cm) = &account.cookie_manager {
+                        cm.reset_to_profile_ua();
+                    }
+                }
+                for ticket in &self.bilibiliticket_list {
+                    if let Some(cm) = &ticket.account.cookie_manager {
+                        cm.reset_to_profile_ua();
+                    }
                 }
             }
         }
@@ -1424,7 +1455,8 @@ impl Myapp {
         let req = TaskRequest::AddAccountRequest(AddAccountRequest {
             cookie,
             client: self.client.clone(),
-            user_agent: self.effective_ua(),
+            // 未开启自定义 UA 时传空串，由 add_account_async 按新账号 UID 绑定专属国行机型与最新 BiliApp WebView UA
+            user_agent: self.custom_ua_override().unwrap_or_default(),
             source: source.to_string(),
         });
         if let Err(e) = self.task_manager.submit_task(req) {
@@ -2568,17 +2600,6 @@ fn load_local_permissions(public_key: &str) -> Value {
         }
     }
     json!({})
-}
-
-fn generate_random_string(length: usize) -> String {
-    use rand::distributions::Alphanumeric;
-    use rand::{thread_rng, Rng};
-
-    thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(length)
-        .map(|c| c as char)
-        .collect()
 }
 
 /// 读取系统剪贴板文本（自动去除控制字符与首尾空白）

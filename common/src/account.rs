@@ -7,13 +7,13 @@ use reqwest::header::HeaderValue;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::cookie_manager::CookieManager;
+use crate::cookie_manager::{parse_cookie_pairs, CookieManager};
+use crate::webview_profile::{get_recent_bili_app_versions, WebViewDeviceProfile};
 
 const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
 const EXIT_URL: &str = "https://passport.bilibili.com/login/exit/v2";
 const NAV_MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-const FALLBACK_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -135,15 +135,6 @@ pub(crate) fn sanitize_cookie_input(raw: &str) -> Result<String, String> {
     Ok(cleaned.to_string())
 }
 
-fn sanitize_ua(ua: &str) -> &str {
-    let trimmed = ua.trim();
-    if !trimmed.is_empty() && HeaderValue::from_str(trimmed).is_ok() {
-        trimmed
-    } else {
-        FALLBACK_UA
-    }
-}
-
 pub(crate) fn normalize_avatar_url(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -160,9 +151,32 @@ pub(crate) fn normalize_avatar_url(raw: Option<&str>) -> Option<String> {
 
 pub async fn add_account_async(cookie: &str, client: &Client, ua: &str) -> Result<Account, String> {
     let clean_cookie = sanitize_cookie_input(cookie)?;
-    let clean_ua = sanitize_ua(ua);
+    let custom_ua_opt = {
+        let trimmed = ua.trim();
+        if !trimmed.is_empty() && HeaderValue::from_str(trimmed).is_ok() {
+            Some(trimmed)
+        } else {
+            None
+        }
+    };
 
-    let json = fetch_nav_json(client, &clean_cookie, clean_ua).await?;
+    let nav_ua_owned;
+    let nav_ua = match custom_ua_opt {
+        Some(custom) => custom,
+        None => {
+            let parsed = parse_cookie_pairs(&clean_cookie);
+            let seed = parsed
+                .get("DedeUserID")
+                .map(String::as_str)
+                .unwrap_or("default");
+            let versions = get_recent_bili_app_versions().await;
+            let salt = crate::machine_id::get_machine_id_ob();
+            nav_ua_owned = WebViewDeviceProfile::for_account(seed, &salt, &versions).user_agent;
+            nav_ua_owned.as_str()
+        }
+    };
+
+    let json = fetch_nav_json(client, &clean_cookie, nav_ua).await?;
 
     let code = json.get("code").and_then(|v| v.as_i64());
     if code != Some(0) {
@@ -186,8 +200,16 @@ pub async fn add_account_async(cookie: &str, client: &Client, ua: &str) -> Resul
         return Err("无法获取有效的用户 UID".to_string());
     }
 
-    // 仅在 /nav 校验成功后才初始化 CookieManager
-    let cookie_manager = Arc::new(CookieManager::new(&clean_cookie, Some(clean_ua), 0).await);
+    // 确保传入 CookieManager::new 的原始 Cookie 中携带 DedeUserID，从而稳定绑定该 UID 的专属机型画像
+    let cookie_with_uid = if parse_cookie_pairs(&clean_cookie).contains_key("DedeUserID") {
+        clean_cookie.clone()
+    } else {
+        format!("{}; DedeUserID={}", clean_cookie, uid)
+    };
+
+    // 仅在 /nav 校验成功后才初始化 CookieManager；未开启自定义 UA 时传 None 以启用该账号专属 WebView 画像
+    let cookie_manager =
+        Arc::new(CookieManager::new(&cookie_with_uid, custom_ua_opt, 0).await);
     let csrf = cookie_manager
         .get_cookie("bili_jct")
         .filter(|s| !s.is_empty())
@@ -345,10 +367,11 @@ async fn signout_account_parts(
             .map_err(|e| format!("退出登录请求失败: {}", e))?
     } else {
         let clean_cookie = sanitize_cookie_input(&cookie)?;
+        let fallback_ua = WebViewDeviceProfile::default_for_current_machine().user_agent;
         let temp_client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(REQUEST_TIMEOUT)
-            .user_agent(FALLBACK_UA)
+            .user_agent(fallback_ua)
             .build()
             .map_err(|e| format!("创建临时HTTP客户端失败: {}", e))?;
 

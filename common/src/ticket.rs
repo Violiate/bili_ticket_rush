@@ -225,6 +225,15 @@ impl BilibiliTicket {
             let custom = config.custom_ua.trim().to_string();
             log::info!("使用自定义UA：{}", custom);
             custom
+        } else if let Some(cm) = &account.cookie_manager {
+            let cm_ua = cm.get_ua();
+            if !cm_ua.is_empty() {
+                log::info!("使用账号绑定 WebView UA：{}", cm_ua);
+                cm_ua
+            } else {
+                log::info!("使用默认UA：{}", ua);
+                ua.clone()
+            }
         } else {
             log::info!("使用默认UA：{}", ua);
             ua.clone()

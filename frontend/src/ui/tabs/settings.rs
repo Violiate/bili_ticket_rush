@@ -926,11 +926,28 @@ fn render_global_settings(
                 }
                 if !app.custom_config.open_custom_ua {
                     ui.add_space(3.0);
+                    let preview_ua = app
+                        .account_manager
+                        .accounts
+                        .iter()
+                        .find(|a| a.is_active && a.cookie_manager.is_some())
+                        .or_else(|| {
+                            app.account_manager
+                                .accounts
+                                .iter()
+                                .find(|a| a.cookie_manager.is_some())
+                        })
+                        .and_then(|a| a.cookie_manager.as_ref().map(|cm| cm.get_ua()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| app.base_default_ua.clone());
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("当前默认 UA：{}", app.base_default_ua))
-                                .size(11.5)
-                                .color(palette.text_hint),
+                            egui::RichText::new(format!(
+                                "当前默认策略：按账号自动绑定独立国行安卓机型与最新 BiliApp WebView\n当前生效示例：{}",
+                                preview_ua
+                            ))
+                            .size(11.5)
+                            .color(palette.text_hint),
                         )
                         .wrap(true),
                     );

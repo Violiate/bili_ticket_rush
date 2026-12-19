@@ -15,6 +15,7 @@ pub mod web_ck_obfuscated;
 pub mod machine_id;
 pub mod gen_cp;
 pub mod fe_sign;
+pub mod webview_profile;
 pub mod impersonate_http;
 // 重导出日志收集器
 pub use record_log::LOG_COLLECTOR;
