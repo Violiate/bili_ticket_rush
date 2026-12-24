@@ -1379,12 +1379,18 @@ impl TaskManager for TaskManagerImpl {
 
                                     tokio::spawn(async move {
                                         log::debug!("正在获取项目 {} (task_id={})", project_id, task_id);
-                                        let response =
-                                            get_project(cookie_manager, &project_id, &referer_link)
-                                                .await;
+                                        let response = match get_ticketinfo_req.calendar_day {
+                                            Some((date, project)) => {
+                                                get_project_day(
+                                                    cookie_manager, &project_id, &referer_link,
+                                                    *project, &date,
+                                                ).await
+                                            }
+                                            None => get_project(cookie_manager, &project_id, &referer_link).await,
+                                        };
                                         let (success, ticket_info, message) = match response {
                                             Ok(info) => {
-                                                if info.data.screen_list.is_empty() {
+                                                if info.data.screen_list.is_empty() && info.data.sales_dates.is_empty() {
                                                     log::warn!("项目信息获取成功但场次列表为空，可能是API格式变化");
                                                 }
                                                 let msg =

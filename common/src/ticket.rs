@@ -261,6 +261,11 @@ impl BilibiliTicket {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SalesDate {
+    pub date: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct TicketInfo {
     pub id: Option<i32>,
@@ -275,6 +280,10 @@ pub struct TicketInfo {
     pub sale_begin: Option<i64>,     // 开售时间
     pub sale_end: Option<i64>,       // 截止时间
     pub count_down: Option<i64>,     // 倒计时（可能有负数）
+    // 日历项目的 getV2 只包含 show_date 当天的场次。场次自身的 show_date 可能是开售日。
+    pub show_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sales_dates: Vec<SalesDate>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screen_list: Vec<ScreenInfo>, // 场次列表
     pub sale_flag_number: Option<usize>, // 售票标志位
@@ -331,7 +340,7 @@ impl TicketInfo {
         if self.id_bind.is_none() {
             missing.push("id_bind(实名绑定标识)");
         }
-        if self.screen_list.is_empty() {
+        if self.screen_list.is_empty() && self.sales_dates.len() <= 1 {
             missing.push("screen_list(场次列表为空)");
         }
 
@@ -386,6 +395,7 @@ pub struct ScreenInfo {
     #[serde(default, deserialize_with = "deserialize_non_negative_usize")]
     pub sale_start: usize, // 开售时间
     pub sale_flag_number: usize, // 售票标志位
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub show_date: String, // 展示信息
 }
 

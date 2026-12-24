@@ -565,6 +565,46 @@ impl Myapp {
         app
     }
 
+    pub(crate) fn request_project_info(&mut self, uid: i64, date: Option<String>) {
+        if self.project_info_requesting {
+            return;
+        }
+        let Some(ticket) = self.bilibiliticket_list.iter().find(|t| t.uid == uid) else {
+            return;
+        };
+        let Some(cookie_manager) = ticket.account.cookie_manager.clone() else {
+            self.project_info_error = Some(if self.initializing_account_uids.contains(&uid) {
+                "账号客户端正在初始化，请稍后点击重试".to_string()
+            } else {
+                "账号客户端未初始化，请重新登录".to_string()
+            });
+            return;
+        };
+        let calendar_day = date
+            .zip(ticket.project_info.as_ref())
+            .map(|(date, project)| (date, Box::new(project.clone())));
+        let req = TaskRequest::GetTicketInfoRequest(GetTicketInfoRequest {
+            task_id: String::new(),
+            uid,
+            project_id: ticket.project_id.clone(),
+            cookie_manager,
+            referer_link: ticket.referer.clone(),
+            calendar_day,
+        });
+        self.project_info_error = None;
+        match self.task_manager.submit_task(req) {
+            Ok(task_id) => {
+                self.project_info_requesting = true;
+                self.project_info_active_task_id = Some(task_id);
+                self.project_info_last_request_time = Some(Instant::now());
+            }
+            Err(e) => {
+                self.project_info_active_task_id = None;
+                self.project_info_error = Some(format!("提交项目请求失败: {}", e));
+            }
+        }
+    }
+
     pub fn show_error(&mut self, msg: impl Into<String>) {
         self.active_banner = Some(NotificationBanner {
             kind: BannerKind::Error,
@@ -2239,40 +2279,7 @@ impl eframe::App for Myapp {
                         .map(|t| t.elapsed() >= Duration::from_secs(2))
                         .unwrap_or(true);
                     if cooldown_ok {
-                        if let Some(ticket) = self
-                            .bilibiliticket_list
-                            .iter()
-                            .find(|t| t.uid == account_id)
-                            .cloned()
-                        {
-                            if let Some(cm) = ticket.account.cookie_manager.clone() {
-                                let req = TaskRequest::GetTicketInfoRequest(GetTicketInfoRequest {
-                                    task_id: String::new(),
-                                    uid: ticket.uid,
-                                    project_id: ticket.project_id.clone(),
-                                    cookie_manager: cm,
-                                    referer_link: ticket.referer.clone(),
-                                });
-                                match self.task_manager.submit_task(req) {
-                                    Ok(task_id) => {
-                                        self.project_info_requesting = true;
-                                        self.project_info_active_task_id = Some(task_id);
-                                        self.project_info_last_request_time = Some(Instant::now());
-                                    }
-                                    Err(e) => {
-                                        self.project_info_active_task_id = None;
-                                        self.project_info_error =
-                                            Some(format!("提交项目请求失败: {}", e));
-                                    }
-                                }
-                            } else {
-                                self.project_info_error = Some(if self.initializing_account_uids.contains(&account_id) {
-                                    "账号客户端正在初始化，请稍后点击重试".to_string()
-                                } else {
-                                    "账号客户端未初始化，请重新登录".to_string()
-                                });
-                            }
-                        }
+                        self.request_project_info(account_id, None);
                     }
                 }
                 windows::screen_info::show(self, ctx, account_id);
@@ -2322,31 +2329,8 @@ impl eframe::App for Myapp {
                                 .project_info_last_request_time
                                 .map(|t| t.elapsed() >= Duration::from_secs(2))
                                 .unwrap_or(true);
-                            if cooldown_ok {
-                                if let Some(cm) = ticket.account.cookie_manager.clone() {
-                                    let req = TaskRequest::GetTicketInfoRequest(
-                                        GetTicketInfoRequest {
-                                            task_id: String::new(),
-                                            uid: ticket.uid,
-                                            project_id: ticket.project_id.clone(),
-                                            cookie_manager: cm,
-                                            referer_link: ticket.referer.clone(),
-                                        },
-                                    );
-                                    match self.task_manager.submit_task(req) {
-                                        Ok(task_id) => {
-                                            self.project_info_requesting = true;
-                                            self.project_info_active_task_id = Some(task_id);
-                                            self.project_info_last_request_time =
-                                                Some(Instant::now());
-                                        }
-                                        Err(e) => {
-                                            self.project_info_active_task_id = None;
-                                            self.project_info_error =
-                                                Some(format!("提交项目请求失败: {}", e));
-                                        }
-                                    }
-                                }
+                            if cooldown_ok && ticket.account.cookie_manager.is_some() {
+                                self.request_project_info(ticket.uid, None);
                             }
                         }
                     }

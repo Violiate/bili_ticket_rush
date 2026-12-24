@@ -154,6 +154,7 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
     }
 
     let mut chosen_ticket: Option<ChosenTicket> = None;
+    let mut requested_date = None;
     let mut close_clicked = false;
     let mut retry_clicked = false;
 
@@ -246,7 +247,7 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
             };
 
             // 错误状态：保持全区域可缩放骨架，展示内联错误 + 重试 + 关闭
-            if let Some(err_msg) = project_info_error_ref {
+            if let Some(err_msg) = project_info_error_ref.filter(|_| project_info_ref.is_none()) {
                 show_resizable_frame_with(
                     ui,
                     &mut retry_clicked,
@@ -400,6 +401,27 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
                     render_project_header(ui, ticket_data, card_inner_w, &palette);
                     ui.add_space(10.0);
 
+                    if ticket_data.sales_dates.len() > 1 {
+                        requested_date = ui
+                            .add_enabled_ui(!project_info_requesting, |ui| {
+                                render_calendar(ui, ticket_data, &palette)
+                            })
+                            .inner;
+                        if project_info_requesting || requested_date.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("正在加载所选日期的场次…");
+                            });
+                            return;
+                        }
+                        if let Some(message) = project_info_error_ref {
+                            ui.colored_label(palette.error_text, message);
+                            ui.label("请重新选择日期或刷新项目。");
+                            return;
+                        }
+                        ui.add_space(8.0);
+                    }
+
                     // 2. 步骤①：选择场次
                     render_screen_selector_card(
                         ui,
@@ -433,6 +455,16 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
                 },
             );
         });
+
+    if retry_clicked && window_open && !close_clicked {
+        requested_date = project_info_ref
+            .filter(|project| project.sales_dates.len() > 1)
+            .and_then(|project| project.show_date.clone());
+    }
+    if let Some(date) = requested_date.filter(|_| window_open && !close_clicked) {
+        app.request_project_info(uid, Some(date));
+        return;
+    }
 
     if retry_clicked {
         app.project_info_requesting = false;
@@ -557,6 +589,34 @@ fn render_project_header(
         });
 }
 
+fn render_calendar(
+    ui: &mut egui::Ui,
+    project: &TicketInfo,
+    palette: &ScreenPalette,
+) -> Option<String> {
+    let mut requested = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        ui.label(
+            RichText::new("活动日期")
+                .strong()
+                .color(palette.text_primary),
+        );
+        for day in &project.sales_dates {
+            let selected = project.show_date.as_deref() == Some(day.date.as_str());
+            let button = egui::Button::new(RichText::new(&day.date).size(13.5))
+                .wrap(false)
+                .rounding(6.0)
+                .min_size(egui::vec2(100.0, 30.0))
+                .selected(selected);
+            if ui.add(button).clicked() {
+                requested = Some(day.date.clone());
+            }
+        }
+    });
+    requested
+}
+
 fn render_screen_selector_card(
     ui: &mut egui::Ui,
     ticket_data: &TicketInfo,
@@ -579,16 +639,20 @@ fn render_screen_selector_card(
                         .color(palette.text_primary),
                 );
                 ui.label(
-                    RichText::new(format!("(共 {} 个场次)", ticket_data.screen_list.len()))
-                        .size(12.5)
-                        .color(palette.text_muted),
+                    RichText::new(if ticket_data.sales_dates.len() > 1 {
+                        format!("(当天 {} 个场次)", ticket_data.screen_list.len())
+                    } else {
+                        format!("(共 {} 个场次)", ticket_data.screen_list.len())
+                    })
+                    .size(12.5)
+                    .color(palette.text_muted),
                 );
             });
             ui.add_space(8.0);
 
             if ticket_data.screen_list.is_empty() {
                 ui.label(
-                    RichText::new("该项目当前暂无可选场次")
+                    RichText::new("当前暂无可选场次")
                         .size(13.5)
                         .color(palette.text_muted),
                 );
@@ -596,6 +660,10 @@ fn render_screen_selector_card(
             }
 
             let mut screen_list_ui = |ui: &mut egui::Ui| {
+                // 先给整张卡片预留宽度，避免行尾剩余空间把场次名挤成竖排。
+                let width = ui.available_width();
+                let columns = ((width + 8.0) / 184.0).floor().max(1.0);
+                let chip_width = ((width + 8.0) / columns - 8.0).floor();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                     for (idx, screen) in ticket_data.screen_list.iter().enumerate() {
@@ -604,7 +672,7 @@ fn render_screen_selector_card(
                         let (status_label, status_tone) = resolve_screen_status(screen);
                         let (_, status_fg) = palette.tone_colors(status_tone);
 
-                        let chip_id = ui.id().with(("screen_chip", idx));
+                        let chip_id = ui.id().with(("screen_chip", screen.id, idx));
                         let hovered_prev = ui
                             .ctx()
                             .data(|d| d.get_temp::<bool>(chip_id).unwrap_or(false));
@@ -624,31 +692,38 @@ fn render_screen_selector_card(
                             Stroke::new(1.0, palette.row_border)
                         };
 
-                        let frame_resp = egui::Frame::none()
-                            .fill(fill)
-                            .stroke(stroke)
-                            .rounding(8.0)
-                            .inner_margin(egui::Margin::symmetric(12.0, 7.0))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(
-                                        RichText::new(screen_name)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(if is_selected {
-                                                palette.accent
-                                            } else {
-                                                palette.text_primary
-                                            }),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("● {}", status_label))
-                                            .size(11.5)
-                                            .color(status_fg),
-                                    );
-                                });
-                            })
+                        let frame_resp = ui
+                            .allocate_ui_with_layout(
+                                egui::vec2(chip_width, 48.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    egui::Frame::none()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .rounding(8.0)
+                                        .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width((chip_width - 24.0).max(1.0));
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(
+                                                RichText::new(screen_name)
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(if is_selected {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_primary
+                                                    }),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("● {}", status_label))
+                                                    .size(11.5)
+                                                    .color(status_fg),
+                                            );
+                                        })
+                                },
+                            )
+                            .inner
                             .response;
 
                         let interact_resp = ui
@@ -666,10 +741,10 @@ fn render_screen_selector_card(
             };
 
             // 场次较多时自动限高滚动，避免把下方的票种列表挤出首屏
-            if ticket_data.screen_list.len() > 6 {
+            if ticket_data.screen_list.len() > 12 {
                 egui::ScrollArea::vertical()
-                    .id_source("screen_chips_scroll")
-                    .max_height(140.0)
+                    .id_source(("screen_chips_scroll", &ticket_data.show_date))
+                    .max_height(220.0)
                     .show(ui, screen_list_ui);
             } else {
                 screen_list_ui(ui);
@@ -679,7 +754,14 @@ fn render_screen_selector_card(
             if let Some(idx) = *selected_screen_index {
                 if let Some(selected_screen) = ticket_data.screen_list.get(idx) {
                     let mut meta_parts: Vec<String> = Vec::new();
-                    if let Some(ts) = selected_screen.start_time.filter(|&v| v > 0) {
+                    if let Some(name) = selected_screen
+                        .name
+                        .as_deref()
+                        .filter(|_| ticket_data.sales_dates.len() > 1)
+                    {
+                        // 日历接口同一天的所有时段可能共用当天首场的 start_time。
+                        meta_parts.push(format!("已选场次: {}", name));
+                    } else if let Some(ts) = selected_screen.start_time.filter(|&v| v > 0) {
                         meta_parts.push(format!("演出开始: {}", format_timestamp(ts)));
                     }
                     if selected_screen.sale_start > 0 {
@@ -1274,6 +1356,104 @@ mod tests {
     };
     use common::ticket::{SaleFlag, ScreenInfo, ScreenTicketInfo, TicketInfo};
     use eframe::egui;
+
+    #[test]
+    fn calendar_dates_and_last_screen_remain_clickable_when_wrapped() {
+        let project = TicketInfo {
+            show_date: Some("2026-12-28".into()),
+            sales_dates: [
+                "2026-12-28",
+                "2026-12-29",
+                "2026-12-30",
+                "2026-12-31",
+                "2027-01-01",
+                "2027-01-02",
+                "2027-01-03",
+            ]
+            .iter()
+            .map(|date| common::ticket::SalesDate {
+                date: date.to_string(),
+            })
+            .collect(),
+            screen_list: (10..21)
+                .map(|h| ScreenInfo {
+                    id: Some(h),
+                    name: Some(format!("12月28日 {h}:00-{}:00", h + 1)),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for width in [520.0, 780.0, 1200.0] {
+            let ctx = egui::Context::default();
+            crate::ui::fonts::configure_fonts(&ctx);
+            let palette = ScreenPalette::from_dark_mode(false);
+            let mut selected = Some(0);
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut date = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 1200.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            date = super::render_calendar(ui, &project, &palette);
+                            render_screen_selector_card(
+                                ui,
+                                &project,
+                                &mut selected,
+                                width - 52.0,
+                                &palette,
+                            );
+                        });
+                    },
+                );
+                (output, date, selected)
+            };
+            let (output, _, _) = frame(vec![]);
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| {
+                        let egui::Shape::Text(t) = &s.shape else {
+                            return None;
+                        };
+                        if t.galley.text() != label {
+                            return None;
+                        }
+                        assert_eq!(t.galley.rows.len(), 1, "{width}: {label}");
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        assert!(rect.right() <= width && s.clip_rect.contains(rect.center()));
+                        Some(rect.center())
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}"))
+            };
+            for screen in &project.screen_list {
+                position(screen.name.as_deref().unwrap());
+            }
+            let mut click = |pos| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+                frame(vec![button(false)])
+            };
+            assert_eq!(
+                click(position("2027-01-03")).1.as_deref(),
+                Some("2027-01-03")
+            );
+            assert_eq!(click(position("12月28日 20:00-21:00")).2, Some(10));
+        }
+    }
 
     #[test]
     fn ticket_row_width_never_exceeds_available_width_for_valid_window_sizes() {
