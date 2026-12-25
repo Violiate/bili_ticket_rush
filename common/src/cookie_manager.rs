@@ -248,6 +248,26 @@ pub(crate) fn parse_set_cookie_header(header: &str) -> Option<(String, String)> 
 }
 
 impl CookieManager {
+    /// 确保传入 `CookieManager::new` 的原始 Cookie 包含非空 `DedeUserID`，以稳定派生该账号专属的 WebView 设备画像
+    pub fn ensure_uid_cookie(cookie: &str, uid: i64) -> String {
+        if uid <= 0 {
+            return cookie.to_string();
+        }
+        let has_uid = parse_cookie_pairs(cookie)
+            .get("DedeUserID")
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_uid {
+            cookie.to_string()
+        } else {
+            let trimmed = cookie.trim().trim_end_matches(';').trim();
+            if trimmed.is_empty() {
+                format!("DedeUserID={}", uid)
+            } else {
+                format!("{}; DedeUserID={}", trimmed, uid)
+            }
+        }
+    }
+
     pub async fn new(
         original_cookie: &str,
         user_agent: Option<&str>,
@@ -1066,5 +1086,21 @@ mod tests {
         cm.reset_to_profile_ua();
         assert_eq!(cm.get_ua(), prof.user_agent);
         assert_eq!(cm.get_cookie("feSign").as_deref(), Some(initial_fe_sign.as_str()));
+    }
+
+    #[test]
+    fn ensure_uid_cookie_appends_when_missing_and_preserves_when_present() {
+        assert_eq!(
+            CookieManager::ensure_uid_cookie("SESSDATA=abc; bili_jct=def", 41405),
+            "SESSDATA=abc; bili_jct=def; DedeUserID=41405"
+        );
+        assert_eq!(
+            CookieManager::ensure_uid_cookie("SESSDATA=abc; DedeUserID=41405;", 41405),
+            "SESSDATA=abc; DedeUserID=41405;"
+        );
+        assert_eq!(
+            CookieManager::ensure_uid_cookie("  ", 41405),
+            "DedeUserID=41405"
+        );
     }
 }

@@ -269,7 +269,7 @@ impl BilibiliTicket {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SalesDate {
     pub date: String,
 }
@@ -283,7 +283,7 @@ pub struct TicketInfo {
     pub start_time: Option<i64>,
     pub end_time: Option<i64>,
     pub pick_seat: Option<usize>,    // 0:不选座 1:选座
-    pub project_type: Option<usize>, // 未知作用，bw2024 是 type1
+    pub project_type: Option<usize>, // 1:普通项目(getV2返回全量场次) 2:日历分片项目(需infoByDate按日加载)
     #[serde(default, deserialize_with = "deserialize_opt_non_negative_usize")]
     pub express_fee: Option<usize>, // 快递费（接口可能返回 -1，映射为 None）
     pub sale_begin: Option<i64>,     // 开售时间
@@ -305,6 +305,52 @@ pub struct TicketInfo {
 }
 
 impl TicketInfo {
+    /// 判断该项目是否属于需要按日加载场次的日历分片项目：
+    /// - 普通多日漫展/演出（`project_type == Some(1)`，如 CP33、萤火虫等）在 `getV2` 中已返回全量日期场次，
+    ///   且调用 `infoByDate` 会返回 `data: null`，不可走按日分片接口；
+    /// - 日历预约项目（`project_type == Some(2)`，或未显式标记为 1 的多日期项目）才启用按日切换。
+    pub fn has_sharded_calendar(&self) -> bool {
+        self.project_type != Some(1) && self.sales_dates.len() > 1
+    }
+
+    /// 合并可选日期列表（保留主接口已折叠的售罄日期，去重并按日期升序排列）
+    pub fn merge_sales_dates(&mut self, incoming: &[SalesDate]) {
+        for item in incoming {
+            let clean = item.date.trim();
+            if !clean.is_empty() && !self.sales_dates.iter().any(|d| d.date == clean) {
+                self.sales_dates.push(SalesDate {
+                    date: clean.to_string(),
+                });
+            }
+        }
+        self.sales_dates.sort_by(|a, b| a.date.cmp(&b.date));
+    }
+
+    /// 解析目标场次与票种的精确开售时间戳（分批开售的多日/多档项目优先取所选票种或场次的开售时间）
+    pub fn resolve_target_sale_begin(&self, screen_id: &str, ticket_id: &str) -> Option<i64> {
+        let sid_opt = screen_id.trim().parse::<usize>().ok();
+        let tid_opt = ticket_id.trim().parse::<usize>().ok();
+        if let Some(sid) = sid_opt {
+            if let Some(screen) = self.screen_list.iter().find(|s| s.id == Some(sid)) {
+                if let Some(tid) = tid_opt {
+                    if let Some(ts) = screen
+                        .ticket_list
+                        .iter()
+                        .find(|t| t.id == Some(tid))
+                        .and_then(|t| t.saleStart)
+                        .filter(|&v| v > 0)
+                    {
+                        return Some(ts as i64);
+                    }
+                }
+                if screen.sale_start > 0 {
+                    return Some(screen.sale_start as i64);
+                }
+            }
+        }
+        self.sale_begin
+    }
+
     /// 如果 sale_begin 缺失或 <= 0，仅从 screen.sale_start 与 ticket.saleStart 提取开售时间作为 fallback
     /// （不使用 screen.start_time，因为它是演出日期而非开售时间）
     pub fn fill_missing_sale_begin(&mut self) {

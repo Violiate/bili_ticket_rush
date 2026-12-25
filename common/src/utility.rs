@@ -7,6 +7,8 @@ pub const MAX_DEFAULT_BUYERS_PER_ACCOUNT: usize = 2;
 pub const MAX_RECENT_PROJECTS: usize = 6;
 pub const MIN_ORDER_RETRY_COUNT: u32 = 10;
 pub const MAX_ORDER_RETRY_COUNT: u32 = 2000;
+/// v6.6.x 及更早版本内置写入配置文件的旧版默认 Nexus 5 自定义 UA
+pub const LEGACY_DEFAULT_CUSTOM_UA: &str = "Mozilla/5.0 (Linux; Android 6.0; Nexus 5 Build/MRA58N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
 
 fn default_grab_interval_ms() -> u64 {
     2000
@@ -205,6 +207,18 @@ impl CustomConfig {
         self.recent_projects.retain(|item| item.project_id != pid);
     }
 
+    /// 自动识别并清理历史版本内置写入配置文件的 `Nexus 5` 硬编码默认 UA，
+    /// 使升级用户自动切换到按账号绑定的国行安卓 BiliApp WebView 自洽画像；用户自行填写的真实自定义 UA 不受影响。
+    pub fn migrate_legacy_default_ua(&mut self) -> bool {
+        if self.custom_ua.trim() == LEGACY_DEFAULT_CUSTOM_UA {
+            self.open_custom_ua = false;
+            self.custom_ua.clear();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 钳位抢票轮询与重试微调参数到安全区间，防止异常配置引发高频风控或 0ms 死循环
     pub fn clamp_tuning_bounds(&mut self) {
         self.grab_interval_ms = self.grab_interval_ms.clamp(500, 10_000);
@@ -377,5 +391,26 @@ mod tests {
 
         cfg.remove_recent_project("10010");
         assert_eq!(cfg.recent_projects.len(), MAX_RECENT_PROJECTS - 1);
+    }
+
+    #[test]
+    fn migrate_legacy_default_ua_clears_old_nexus5_preset_but_preserves_user_custom_ua() {
+        let mut legacy_cfg = CustomConfig::new();
+        legacy_cfg.open_custom_ua = true;
+        legacy_cfg.custom_ua = format!("  {}  ", LEGACY_DEFAULT_CUSTOM_UA);
+        assert!(legacy_cfg.migrate_legacy_default_ua());
+        assert!(!legacy_cfg.open_custom_ua);
+        assert!(legacy_cfg.custom_ua.is_empty());
+        assert!(!legacy_cfg.migrate_legacy_default_ua());
+
+        let mut custom_cfg = CustomConfig::new();
+        custom_cfg.open_custom_ua = true;
+        custom_cfg.custom_ua = "Mozilla/5.0 (Linux; Android 15; CustomDevice; wv) BiliApp/9240300".to_string();
+        assert!(!custom_cfg.migrate_legacy_default_ua());
+        assert!(custom_cfg.open_custom_ua);
+        assert_eq!(
+            custom_cfg.custom_ua,
+            "Mozilla/5.0 (Linux; Android 15; CustomDevice; wv) BiliApp/9240300"
+        );
     }
 }

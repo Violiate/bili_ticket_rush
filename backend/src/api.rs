@@ -634,6 +634,49 @@ pub async fn get_project_with_options(
         Err(e) => Err(format!("请求失败: {}", e)),
     };
 
+    let result = match result {
+        Ok(mut info) => {
+            // 日历分片项目（project_type == 2）在部分日期售罄后 getV2 的 sales_dates 会折叠售罄日，
+            // 交互加载时顺带调用一次 infoByDate 补全完整可选日期列表，保证首屏即可切换所有日期。
+            if allow_cache_fallback && info.data.project_type == Some(2) {
+                if let Some(seed_date) = info
+                    .data
+                    .show_date
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| info.data.sales_dates.first().map(|d| d.date.clone()))
+                {
+                    if let Ok(day_raw) = fetch_project_day_raw(
+                        &cookie_manager,
+                        project_id,
+                        effective_referer,
+                        &seed_date,
+                    )
+                    .await
+                    {
+                        if extract_api_error(&day_raw).is_none() {
+                            if info.data.screen_list.is_empty()
+                                && day_raw["data"].get("screen_list").is_some()
+                            {
+                                if let Ok(merged) =
+                                    merge_project_day(info.data.clone(), &seed_date, day_raw)
+                                {
+                                    info.data = merged.data;
+                                }
+                            } else if let Ok(day_resp) =
+                                serde_json::from_value::<InfoResponse>(day_raw)
+                            {
+                                info.data.merge_sales_dates(&day_resp.data.sales_dates);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(info)
+        }
+        Err(e) => Err(e),
+    };
+
     match result {
         Ok(info) => {
             if allow_cache_fallback {
@@ -671,6 +714,30 @@ pub async fn get_project(
     get_project_with_options(cookie_manager, project_id, referer, true).await
 }
 
+async fn fetch_project_day_raw(
+    cookie_manager: &CookieManager,
+    project_id: &str,
+    referer: &str,
+    date: &str,
+) -> Result<Value, String> {
+    let url = "https://show.bilibili.com/api/ticket/project/infoByDate";
+    let default_detail_referer = build_project_detail_webview_url(project_id);
+    let effective_referer = Some(referer.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_detail_referer.as_str());
+    let req = cookie_manager
+        .get_with_headers(url, HashMap::from([("Referer", effective_referer)]))
+        .await;
+    req.query(&[("id", project_id), ("date", date)])
+        .send()
+        .await
+        .and_then(|res| res.error_for_status())
+        .map_err(|e| format!("获取 {date} 场次失败：{e}"))?
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("解析 {date} 场次失败：{e}"))
+}
+
 /// 日历项目按需加载一天。infoByDate 的 data.show_date 仍可能指向默认日。
 pub async fn get_project_day(
     cookie_manager: Arc<CookieManager>,
@@ -679,10 +746,12 @@ pub async fn get_project_day(
     project: TicketInfo,
     date: &str,
 ) -> Result<InfoResponse, String> {
-    // 刷新当前日期时也更新项目详情，避免刷新后跳回默认日。
+    let prior_sales_dates = project.sales_dates.clone();
+    // 刷新当前日期时也更新项目详情，同时保留完整日期集合（避免主接口折叠售罄日后导致当前日期丢失）。
     let project = if project.show_date.as_deref() == Some(date) {
-        let fresh = get_project(cookie_manager.clone(), project_id, referer).await?;
-        if fresh.data.show_date.as_deref() == Some(date) {
+        let mut fresh = get_project(cookie_manager.clone(), project_id, referer).await?;
+        fresh.data.merge_sales_dates(&prior_sales_dates);
+        if fresh.data.show_date.as_deref() == Some(date) && !fresh.data.screen_list.is_empty() {
             return Ok(fresh);
         }
         fresh.data
@@ -691,27 +760,12 @@ pub async fn get_project_day(
     };
     if project.id.is_none()
         || project.id != project_id.parse().ok()
+        || !project.has_sharded_calendar()
         || !project.sales_dates.iter().any(|d| d.date == date)
     {
         return Err("项目或日期已变更，请刷新项目".into());
     }
-    let url = "https://show.bilibili.com/api/ticket/project/infoByDate";
-    let req = if referer.trim().is_empty() {
-        cookie_manager.get(url).await
-    } else {
-        cookie_manager
-            .get_with_headers(url, HashMap::from([("Referer", referer)]))
-            .await
-    };
-    let raw = req
-        .query(&[("id", project_id), ("date", date)])
-        .send()
-        .await
-        .and_then(|res| res.error_for_status())
-        .map_err(|e| format!("获取 {date} 场次失败：{e}"))?
-        .json::<Value>()
-        .await
-        .map_err(|e| format!("解析 {date} 场次失败：{e}"))?;
+    let raw = fetch_project_day_raw(&cookie_manager, project_id, referer, date).await?;
     merge_project_day(project, date, raw)
 }
 
@@ -766,9 +820,10 @@ fn merge_project_day(
         }
     }
     if day.data.sales_dates.iter().any(|d| d.date == date) {
-        project.sales_dates = day.data.sales_dates;
+        project.merge_sales_dates(&day.data.sales_dates);
     }
     project.show_date = Some(date.to_string());
+    project.fill_missing_sale_begin();
     Ok(InfoResponse {
         data: project,
         ..Default::default()
@@ -1954,6 +2009,55 @@ mod tests {
         let result = merge(json!({"code":0, "data":{"screen_list":[]}})).unwrap();
         assert!(result.data.screen_list.is_empty());
         assert_eq!(result.data.show_date.as_deref(), Some("2027-01-03"));
+    }
+
+    #[test]
+    fn calendar_merge_preserves_sold_out_dates_backfills_sale_begin_and_skips_type1_conventions() {
+        // 1. project_type == 1 的普通多日漫展（如 CP33 / 萤火虫）不走按日分片日历
+        let cp33: TicketInfo = serde_json::from_value(json!({
+            "id": 1008877, "name": "CP33", "project_type": 1, "id_bind": 2,
+            "show_date": "2026-12-26",
+            "sales_dates": [{"date": "2026-12-26"}, {"date": "2026-12-27"}],
+            "screen_list": [{"id": 1045642}, {"id": 1045643}]
+        }))
+        .unwrap();
+        assert!(!cp33.has_sharded_calendar());
+
+        // 2. project_type == 2 的日历分片项目合并时保留完整售罄日期集合并回填缺失的 sale_begin
+        let sharded: TicketInfo = serde_json::from_value(json!({
+            "id": 1009257, "name": "快闪活动", "project_type": 2, "id_bind": 1,
+            "sale_begin": null,
+            "show_date": "2026-12-29",
+            "sales_dates": [{"date": "2026-12-29"}, {"date": "2026-12-30"}],
+            "screen_list": [{"id": 1050390}]
+        }))
+        .unwrap();
+        assert!(sharded.has_sharded_calendar());
+
+        let day = json!({"code": 0, "data": {
+            "show_date": "2026-12-28",
+            "sales_dates": [
+                {"date": "2026-12-28"},
+                {"date": "2026-12-29"},
+                {"date": "2026-12-30"},
+                {"date": "2027-01-01"}
+            ],
+            "screen_list": [{
+                "id": 1050393,
+                "start_time": 1798768800,
+                "show_date": "2027-01-01",
+                "ticket_list": [{"id": 2014826, "saleStart": 1798171200, "saleEnd": 1798772400}]
+            }]
+        }});
+        let merged = merge_project_day(sharded, "2027-01-01", day).unwrap().data;
+        assert_eq!(merged.sales_dates.len(), 4);
+        assert_eq!(merged.sales_dates[0].date, "2026-12-28");
+        assert_eq!(merged.sales_dates[3].date, "2027-01-01");
+        assert_eq!(merged.sale_begin, Some(1798171200));
+        assert_eq!(
+            merged.resolve_target_sale_begin("1050393", "2014826"),
+            Some(1798171200)
+        );
     }
 
     #[test]

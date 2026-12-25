@@ -263,7 +263,7 @@ impl Myapp {
         ui::fonts::configure_fonts(&cc.egui_ctx);
 
         let mut startup_warning: Option<String> = None;
-        let config = match Config::load_config() {
+        let mut config = match Config::load_config() {
             Ok(load_config) => {
                 log::info!("配置文件加载成功");
                 load_config
@@ -342,6 +342,16 @@ impl Myapp {
                 }
             };
         custom_config.clamp_tuning_bounds();
+        if custom_config.migrate_legacy_default_ua() {
+            log::info!(
+                "检测到旧版内置默认 Nexus 5 自定义 UA，已自动迁移为按账号绑定的国行安卓 BiliApp WebView 画像"
+            );
+            if startup_warning.is_none() {
+                if let Err(e) = save_config(&mut config, None, Some(&custom_config), None) {
+                    log::warn!("持久化旧版默认 UA 迁移结果失败: {}", e);
+                }
+            }
+        }
 
         // 默认使用本机派生的国行安卓 BiliApp WebView 画像（不附带任何非标准随机尾巴）；
         // 具体每个已登录账号在初始化 CookieManager 时还会按其 UID 绑定各自专属的机型与屏幕画像。
@@ -369,7 +379,10 @@ impl Myapp {
             .filter(|a| a.cookie_manager.is_none() && !a.cookie.trim().is_empty())
             .map(|a| {
                 initializing_account_uids.insert(a.uid);
-                (a.uid, a.cookie.clone())
+                (
+                    a.uid,
+                    CookieManager::ensure_uid_cookie(&a.cookie, a.uid),
+                )
             })
             .collect();
 
@@ -1507,6 +1520,7 @@ impl Myapp {
     }
 
     fn drain_initialized_clients(&mut self) {
+        let custom_opt = self.custom_ua_override();
         while let Ok((uid, cm)) = self.init_client_rx.try_recv() {
             if !self.initializing_account_uids.remove(&uid) {
                 log::debug!("忽略账号 {} 已过期的后台客户端初始化结果", uid);
@@ -1519,10 +1533,20 @@ impl Myapp {
                 .find(|a| a.uid == uid)
             {
                 if acc.cookie_manager.is_none() {
-                    if self.custom_config.open_custom_ua
-                        && !self.custom_config.custom_ua.trim().is_empty()
-                    {
-                        cm.set_ua(self.custom_config.custom_ua.trim());
+                    match custom_opt.as_deref() {
+                        Some(custom_ua) => {
+                            if cm.get_ua() != custom_ua {
+                                cm.set_ua(custom_ua);
+                            }
+                        }
+                        None => {
+                            if cm
+                                .webview_profile()
+                                .is_some_and(|p| cm.get_ua() != p.user_agent)
+                            {
+                                cm.reset_to_profile_ua();
+                            }
+                        }
                     }
                     acc.cookie_manager = Some(cm);
                     log::debug!("账号 {} 后台客户端初始化完成", acc.name);

@@ -309,8 +309,8 @@ pub(crate) fn classify_confirm_order_error(
     // Layer 1：已知错误码优先（不受消息文案干扰）
     if let Some(code) = failure.code {
         match code {
-            100001 | 100009 | 429 | 412 | 900001 | 219 | 221 | 3 | 80110343 | 500 | 502 | 503
-            | 504 => {
+            100001 | 100009 | 80110430 | 429 | 412 | 900001 | 219 | 221 | 3 | 80110343 | 500
+            | 502 | 503 | 504 => {
                 return GrabOutcome::ConfirmFailed;
             }
             100041 | 100044 | 100050 | 100051 | 900002 => {
@@ -425,6 +425,7 @@ pub(crate) fn is_known_transient_create_order_code(code: i32) -> bool {
             | 221
             | 80110343
             | 100009
+            | 80110430
             | 211
             | 219
             | ERR_DEGRADED_BBR
@@ -452,7 +453,19 @@ pub(crate) fn is_opaque_unknown_create_order_error(code: i32, msg: &str) -> bool
 pub(crate) fn is_transient_prepare_error(code: i32, msg: &str) -> bool {
     matches!(
         code,
-        100001 | 100009 | 429 | 412 | 900001 | 80110343 | 500 | 502 | 503 | 504 | -1001 | -1002
+        100001
+            | 100009
+            | 80110430
+            | 429
+            | 412
+            | 900001
+            | 80110343
+            | 500
+            | 502
+            | 503
+            | 504
+            | -1001
+            | -1002
     ) || contains_retry_hint_message(msg.trim())
 }
 
@@ -493,7 +506,7 @@ pub(crate) fn classify_create_order_error(
             log::info!("B站限速/拥堵({})，正常现象，稍后重试", code);
             return CreateOrderErrorAction::Retry(Duration::from_millis(300));
         }
-        100009 => {
+        100009 | 80110430 => {
             log::info!("当前票种库存不足");
             return CreateOrderErrorAction::Retry(Duration::from_millis(600));
         }
@@ -762,7 +775,7 @@ pub(crate) fn extract_verified_pay_param(
 pub(crate) fn is_transient_mode2_token_error(code: i64) -> bool {
     matches!(
         code,
-        100001 | 100009 | 100017 | 429 | 412 | 80110343 | 502 | 503 | 504 | -1001 | -1002
+        100001 | 100009 | 80110430 | 100017 | 429 | 412 | 80110343 | 502 | 503 | 504 | -1001 | -1002
     )
 }
 
@@ -2040,10 +2053,16 @@ async fn execute_grab_ticket_task(
     match mode {
         0 => {
             log::debug!("定时抢票模式");
-            let sale_begin_opt = project_info.as_ref().and_then(|p| p.sale_begin);
+            let sale_begin_opt = project_info
+                .as_ref()
+                .and_then(|p| p.resolve_target_sale_begin(&screen_id, &ticket_id));
+            let mut countdown_project = project_info.clone();
+            if let Some(ref mut p) = countdown_project {
+                p.sale_begin = sale_begin_opt;
+            }
 
             let initial_countdown = match tokio::select! {
-                res = get_countdown(Arc::clone(&cookie_manager), project_info.clone()) => res,
+                res = get_countdown(Arc::clone(&cookie_manager), countdown_project) => res,
                 _ = wait_for_cancel(&cancel_flag, cancel_rx) => {
                     log::info!("获取倒计时期间任务已取消");
                     set_final_outcome(&final_outcome, TaskStatus::Cancelled, "任务已取消");
@@ -4310,6 +4329,14 @@ mod tests {
         assert!(is_transient_prepare_error(502, ""));
         assert!(is_transient_prepare_error(999999, "当前排队人数过多"));
         assert!(!is_transient_prepare_error(100080, "参数错误"));
+        assert!(is_known_transient_create_order_code(80110430));
+        assert!(!is_opaque_unknown_create_order_error(80110430, ""));
+        assert!(is_transient_prepare_error(80110430, ""));
+        assert!(is_transient_mode2_token_error(80110430));
+        assert_eq!(
+            classify_create_order_error(80110430, "库存不足", Duration::from_millis(400)),
+            CreateOrderErrorAction::Retry(Duration::from_millis(600))
+        );
     }
 
     #[test]

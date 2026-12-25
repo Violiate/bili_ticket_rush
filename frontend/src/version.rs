@@ -1,7 +1,7 @@
 /// 应用对外展示的发布版本号。
 /// 发布新版本时直接修改此处即可；也支持在编译命令中通过环境变量 `APP_VERSION` 覆盖
 /// （例如：`APP_VERSION=6.7.0 cargo build --release`）。
-pub const APP_VERSION: &str = "6.6.6";
+pub const APP_VERSION: &str = "6.8.0";
 
 /// 内部策略客户端兼容版本号（勿随意改动）。
 pub(crate) const POLICY_CLIENT_VERSION: &str = "6.6.6";

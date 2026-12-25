@@ -201,11 +201,7 @@ pub async fn add_account_async(cookie: &str, client: &Client, ua: &str) -> Resul
     }
 
     // 确保传入 CookieManager::new 的原始 Cookie 中携带 DedeUserID，从而稳定绑定该 UID 的专属机型画像
-    let cookie_with_uid = if parse_cookie_pairs(&clean_cookie).contains_key("DedeUserID") {
-        clean_cookie.clone()
-    } else {
-        format!("{}; DedeUserID={}", clean_cookie, uid)
-    };
+    let cookie_with_uid = CookieManager::ensure_uid_cookie(&clean_cookie, uid);
 
     // 仅在 /nav 校验成功后才初始化 CookieManager；未开启自定义 UA 时传 None 以启用该账号专属 WebView 画像
     let cookie_manager =

@@ -401,7 +401,7 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
                     render_project_header(ui, ticket_data, card_inner_w, &palette);
                     ui.add_space(10.0);
 
-                    if ticket_data.sales_dates.len() > 1 {
+                    if ticket_data.has_sharded_calendar() {
                         requested_date = ui
                             .add_enabled_ui(!project_info_requesting, |ui| {
                                 render_calendar(ui, ticket_data, &palette)
@@ -458,7 +458,7 @@ pub fn show(app: &mut Myapp, ctx: &egui::Context, uid: i64) {
 
     if retry_clicked && window_open && !close_clicked {
         requested_date = project_info_ref
-            .filter(|project| project.sales_dates.len() > 1)
+            .filter(|project| project.has_sharded_calendar())
             .and_then(|project| project.show_date.clone());
     }
     if let Some(date) = requested_date.filter(|_| window_open && !close_clicked) {
@@ -639,7 +639,7 @@ fn render_screen_selector_card(
                         .color(palette.text_primary),
                 );
                 ui.label(
-                    RichText::new(if ticket_data.sales_dates.len() > 1 {
+                    RichText::new(if ticket_data.has_sharded_calendar() {
                         format!("(当天 {} 个场次)", ticket_data.screen_list.len())
                     } else {
                         format!("(共 {} 个场次)", ticket_data.screen_list.len())
@@ -757,7 +757,7 @@ fn render_screen_selector_card(
                     if let Some(name) = selected_screen
                         .name
                         .as_deref()
-                        .filter(|_| ticket_data.sales_dates.len() > 1)
+                        .filter(|_| ticket_data.has_sharded_calendar())
                     {
                         // 日历接口同一天的所有时段可能共用当天首场的 start_time。
                         meta_parts.push(format!("已选场次: {}", name));
@@ -1453,6 +1453,65 @@ mod tests {
             );
             assert_eq!(click(position("12月28日 20:00-21:00")).2, Some(10));
         }
+    }
+
+    #[test]
+    fn type1_multi_day_convention_shows_all_screens_directly_without_sharded_calendar() {
+        let cp33 = TicketInfo {
+            project_type: Some(1),
+            show_date: Some("2026-12-26".into()),
+            sales_dates: vec![
+                common::ticket::SalesDate {
+                    date: "2026-12-26".into(),
+                },
+                common::ticket::SalesDate {
+                    date: "2026-12-27".into(),
+                },
+            ],
+            screen_list: vec![
+                ScreenInfo {
+                    id: Some(1045642),
+                    name: Some("2026-12-26".into()),
+                    ..Default::default()
+                },
+                ScreenInfo {
+                    id: Some(1045643),
+                    name: Some("2026-12-27".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!cp33.has_sharded_calendar());
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::configure_fonts(&ctx);
+        let palette = ScreenPalette::from_dark_mode(false);
+        let mut selected = Some(0);
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(780.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_screen_selector_card(ui, &cp33, &mut selected, 700.0, &palette);
+                });
+            },
+        );
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("(共 2 个场次)")));
+        assert!(!texts.iter().any(|t| t.contains("当天")));
     }
 
     #[test]

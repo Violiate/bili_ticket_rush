@@ -1,7 +1,7 @@
 use reqwest::Client as _c1;
 use serde_json::Value as _v1;
 use std::time::{Duration as _d1, SystemTime as _st, UNIX_EPOCH as _ue};
-use rand::{Rng as _r1, seq::SliceRandom as _sr};
+use rand::Rng as _r1;
 use md5;
 use chrono::{Local as _l1, Utc as _u1};
 use uuid::Uuid as _uid;
@@ -442,6 +442,7 @@ fn _obfuscated_delay() {
 }
 
 
+#[allow(dead_code)]
 fn hmac_sha256(key: &str, message: &str) -> Result<String, Box<dyn std::error::Error>> {
     _calc_hmac(key, message).map_err(|e| e.into())
 }
