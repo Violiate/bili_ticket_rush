@@ -283,6 +283,8 @@ pub struct GetTicketInfoRequest {
     pub project_id: String,
     pub cookie_manager: Arc<CookieManager>,
     pub referer_link: String,
+    /// 切换日期时复用项目详情，只请求新日期的场次。
+    pub calendar_day: Option<(String, Box<TicketInfo>)>,
 }
 
 #[derive(Clone, Debug)]

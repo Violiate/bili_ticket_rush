@@ -671,6 +671,110 @@ pub async fn get_project(
     get_project_with_options(cookie_manager, project_id, referer, true).await
 }
 
+/// 日历项目按需加载一天。infoByDate 的 data.show_date 仍可能指向默认日。
+pub async fn get_project_day(
+    cookie_manager: Arc<CookieManager>,
+    project_id: &str,
+    referer: &str,
+    project: TicketInfo,
+    date: &str,
+) -> Result<InfoResponse, String> {
+    // 刷新当前日期时也更新项目详情，避免刷新后跳回默认日。
+    let project = if project.show_date.as_deref() == Some(date) {
+        let fresh = get_project(cookie_manager.clone(), project_id, referer).await?;
+        if fresh.data.show_date.as_deref() == Some(date) {
+            return Ok(fresh);
+        }
+        fresh.data
+    } else {
+        project
+    };
+    if project.id.is_none()
+        || project.id != project_id.parse().ok()
+        || !project.sales_dates.iter().any(|d| d.date == date)
+    {
+        return Err("项目或日期已变更，请刷新项目".into());
+    }
+    let url = "https://show.bilibili.com/api/ticket/project/infoByDate";
+    let req = if referer.trim().is_empty() {
+        cookie_manager.get(url).await
+    } else {
+        cookie_manager
+            .get_with_headers(url, HashMap::from([("Referer", referer)]))
+            .await
+    };
+    let raw = req
+        .query(&[("id", project_id), ("date", date)])
+        .send()
+        .await
+        .and_then(|res| res.error_for_status())
+        .map_err(|e| format!("获取 {date} 场次失败：{e}"))?
+        .json::<Value>()
+        .await
+        .map_err(|e| format!("解析 {date} 场次失败：{e}"))?;
+    merge_project_day(project, date, raw)
+}
+
+fn merge_project_day(
+    mut project: TicketInfo,
+    date: &str,
+    raw: Value,
+) -> Result<InfoResponse, String> {
+    if let Some((code, message)) = extract_api_error(&raw) {
+        return Err(format!("获取 {date} 场次失败 ({code})：{message}"));
+    }
+    if raw["data"].get("screen_list").is_none() {
+        return Err(format!("{date} 缺少场次列表，请刷新项目"));
+    }
+    let day: InfoResponse =
+        serde_json::from_value(raw).map_err(|e| format!("解析 {date} 场次失败：{e}"))?;
+    let project_id = project.id.and_then(|id| usize::try_from(id).ok());
+    project.screen_list = day.data.screen_list;
+    for screen in &mut project.screen_list {
+        // 默认页的 show_date 可能是开售日，用当地场次时间交叉检查按日返回的数据。
+        if let Some(ts) = screen.start_time.filter(|&ts| ts > 0) {
+            if let Some(start) = chrono::DateTime::from_timestamp(ts as i64, 0) {
+                let local = start.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap());
+                if local.format("%Y-%m-%d").to_string() != date && screen.show_date != date {
+                    return Err(format!("返回的场次与 {date} 不符，请重新选择日期"));
+                }
+            }
+        }
+        for ticket in &mut screen.ticket_list {
+            if ticket.project_id.is_some() && ticket.project_id != project_id {
+                return Err("场次与当前项目不匹配，请刷新项目".into());
+            }
+            ticket.project_id = project_id;
+        }
+        // 按日接口经常只返回票种级的开售、停售时间。
+        if screen.sale_start == 0 {
+            screen.sale_start = screen
+                .ticket_list
+                .iter()
+                .filter_map(|t| t.saleStart)
+                .filter(|&ts| ts > 0)
+                .min()
+                .unwrap_or_default();
+        }
+        if screen.sale_end == 0 {
+            screen.sale_end = screen
+                .ticket_list
+                .iter()
+                .filter_map(|t| t.saleEnd)
+                .max()
+                .unwrap_or_default();
+        }
+    }
+    if day.data.sales_dates.iter().any(|d| d.date == date) {
+        project.sales_dates = day.data.sales_dates;
+    }
+    project.show_date = Some(date.to_string());
+    Ok(InfoResponse {
+        data: project,
+        ..Default::default()
+    })
+}
+
 fn upsert_cookie(cookies: &mut Vec<(String, String)>, name: &str, value: &str) {
     let name = name.trim();
     if name.is_empty() {
@@ -1797,6 +1901,60 @@ pub(crate) async fn resolve_b23_short_url_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_day_keeps_project_metadata_and_replaces_default_screens() {
+        let project: TicketInfo = serde_json::from_value(json!({
+            "id": 1009257, "name": "跨年活动", "id_bind": 0,
+            "sales_dates": [{"date":"2026-12-28"}, {"date":"2027-01-03"}],
+            "show_date": "2026-12-28", "screen_list": [{"id":1050389}]
+        }))
+        .unwrap();
+        let day = json!({"code":0, "data":{
+            "show_date":"2026-12-28",
+            "screen_list":[{
+                "id":1050465, "start_time":1798941600, "sale_start":null, "sale_end":null,
+                "ticket_list":[{"id":2014898, "project_id":null,
+                    "saleStart":1798171200, "saleEnd":1798981200}]
+            }]
+        }});
+        let result = merge_project_day(project, "2027-01-03", day).unwrap().data;
+        assert_eq!(result.show_date.as_deref(), Some("2027-01-03"));
+        assert_eq!(result.sales_dates.len(), 2);
+        assert_eq!(result.id_bind, Some(0));
+        assert_eq!(result.name.as_deref(), Some("跨年活动"));
+        assert_eq!(result.screen_list.len(), 1);
+        let screen = &result.screen_list[0];
+        assert_eq!(screen.id, Some(1050465));
+        assert_eq!(screen.ticket_list[0].project_id, Some(1009257));
+        assert_eq!(screen.ticket_list[0].id, Some(2014898));
+        assert_eq!(
+            (screen.sale_start, screen.sale_end),
+            (1798171200, 1798981200)
+        );
+    }
+
+    #[test]
+    fn calendar_day_never_substitutes_previous_screens_for_an_empty_or_failed_response() {
+        let project = TicketInfo {
+            id: Some(1009257),
+            screen_list: vec![ScreenInfo::default()],
+            ..Default::default()
+        };
+        let merge = |raw| merge_project_day(project.clone(), "2027-01-03", raw);
+        assert!(merge(json!({"code":-1, "msg":"请求失败"})).is_err());
+        assert!(merge(json!({"code":0, "data":{}})).is_err());
+        assert!(
+            merge(json!({"code":0, "data":{"screen_list":[{"start_time":1798423200}]}})).is_err()
+        );
+        assert!(merge(
+            json!({"code":0, "data":{"screen_list":[{"ticket_list":[{"project_id":99}]}]}})
+        )
+        .is_err());
+        let result = merge(json!({"code":0, "data":{"screen_list":[]}})).unwrap();
+        assert!(result.data.screen_list.is_empty());
+        assert_eq!(result.data.show_date.as_deref(), Some("2027-01-03"));
+    }
 
     #[test]
     fn qrcode_poll_uses_nested_data_code() {
